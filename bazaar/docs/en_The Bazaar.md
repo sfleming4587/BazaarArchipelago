@@ -44,12 +44,13 @@ impossible); you can always try anything. It keeps important items off hard chec
   treated like the next day (winning is harder than just reaching it). Locked Common cards never count. A
   **pack counts as its 10 cards**.
 - **10 wins** also needs **2 of that hero's packs** (or every pack the hero has, if your seed gives it fewer).
-- Bronze, Silver and Gold monsters follow their day. Diamond and Legendary monsters also expect
-  `logic_diamond_cards` / `logic_legendary_cards` (defaults 10 / 20) of the hero's locked cards.
+- Bronze and Silver monsters follow their day. Gold, Diamond and Legendary monsters also expect
+  `logic_gold_cards` / `logic_diamond_cards` / `logic_legendary_cards` (defaults 10 / 20 / 30) of the hero's locked
+  cards.
 - Legendary monsters also need **Legendary Items** (when your seed has it).
 - **Power items** for late Diamond and Legendary monsters: the Expedition Tickets (3), Legendary Items (the first),
-  Event Rarity Progression (the first 2) and **Level Up: Shiny!** - 7 with default settings. They start mattering on
-  your seed's last day minus that number (day 6 by default: day 13 minus 7): that day a Legendary monster wants 1 power item, and each
+  Event Rarity Progression (the first 2), **Level Up: Shiny!** and **Level Up: Surprise Me** - 8 with default settings.
+  They start mattering on your seed's last day minus that number (day 5 by default: day 13 minus 8): that day a Legendary monster wants 1 power item, and each
   later day wants one more, so on the last day a Diamond monster wants them all; a Diamond monster wants one fewer
   than a Legendary on the same day. Never more than your seed has. Spare copies
   never count twice.
@@ -58,9 +59,10 @@ impossible); you can always try anything. It keeps important items off hard chec
 
 ## How many cards are locked?
 
-`locked_cards_percent` (default 80) is the share of the checks left over - after hero, pack and group unlocks,
-traps and bypasses - that hold a different locked card. The rest hold filler. A seed has **one copy of each unlock**:
-no item is duplicated unless you ask for it. Copy counts you set yourself never change: you get exactly
+`locked_cards_percent` (default 100) is the share of the checks left over - after hero, pack and group unlocks,
+traps and bypasses - that hold a different locked card. There are no filler items: below 100, or if a seed runs out
+of cards to lock, the rest hold a spare copy of one of your locked cards (each gets a second copy before any gets a
+third). Otherwise a seed has **one copy of each unlock**: nothing else is duplicated unless you ask for it. Copy counts you set yourself never change: you get exactly
 `legendary_items` Legendary Items unlocks, one Expedition Tickets per ticket when they're progressive, and cards in
 `duplicate_cards` keep their two copies. With `duplicate_all_cards` (casual mode) the percent doesn't apply: every
 spare check holds a locked card, each with a second copy somewhere in the multiworld.
@@ -80,6 +82,9 @@ own unlock, **Merchant: X** or **Event: X** (one item covers every rarity versio
   a locked card: sell it, receive the merchant's unlock, or use a Lock Bypass on it.
 - **Any other locked event:** going in blocks checks for the rest of that run, unless you press **Use Bypass** next
   to it in the alert. Receiving its unlock clears the block too.
+- **Before you pick:** while you have a Lock Bypass, every locked merchant and event on the choice screen gets a
+  small **Use Bypass** button right under its padlock. Press it and that one is allowed for the rest of the run -
+  go in, and take what you like there.
 - **Event Rarity Progression** (`event_rarity_progression`, default 3 copies; 0 turns it off): until you find the
   first copy, Diamond merchants and events are locked; the second unlocks Legendary ones. Every copy past those two
   counts as a Lock Bypass. With `exempt_expeditions` (on by default) the expeditions and every event inside them are
@@ -120,7 +125,7 @@ you have enabled).
 - **Merchant: X** / **Event: X** - you may now use that merchant or event (see above).
 - **Event Rarity Progression** - first Diamond, then Legendary merchants and events; extra copies are Lock Bypasses.
 - **Sell Trap** / **Trap Shield** / **Lock Bypass** (see below).
-- Filler items with no effect (only if the pool somehow runs out of anything else).
+- A spare copy of a locked card (only when a check has nothing else to hold; see above).
 
 ## Checks are blocked while you break a rule
 
@@ -141,12 +146,14 @@ earned in a later run.
 ## Sell Traps
 
 The multiworld contains `sell_traps` Sell Traps (default 3; 0 turns them off). When you receive one, the client
-picks a random item you're holding and gives you `sell_trap_days` days (default 2) to sell it: a trap on day 2 says
+picks a random item you're holding - only one it can see on your board or in your stash right then - and gives you `sell_trap_days` days (default 2) to sell it: a trap on day 2 says
 **before the end of day 3**. That day's PvP fight is the line, just like a locked card: still holding the item when it
 starts loses the rest of the run - and **no Lock Bypass brings back a run lost to a Sell Trap**, you have to concede
 it. Between that day's monster fight and its PvP fight the notice turns into the flaming warning. A trap that arrives
 after the day's PvP fight counts from the next day (it's hour 1 of tomorrow), so it always gets its full days. If it
-arrives while you're between runs or holding nothing it can pick, it's **dodged** and does nothing.
+arrives while you're between runs or holding nothing it can pick, it's **dodged** and does nothing. One that arrives
+mid-fight lands right after the fight, once your board can be seen again. If its item disappears without being sold
+(used up, like a ticket), the trap is done.
 
 ## Trap Shields
 
@@ -161,8 +168,9 @@ The friendly opposite of a Sell Trap: the multiworld contains `lock_bypasses` Lo
 off). A bypass is for the moment you're holding a locked card: next to that card, the alert says **SELL OR USE
 BYPASS** and has a **Use Bypass** button. Press it and the card is yours for the rest of the run - more copies of it
 too, so you can upgrade it, and selling it and buying it back is fine. Checks unblock straight away. The card is
-locked again when the run ends. The same button shows next to a locked event you went into: press it and that
-event is allowed for the rest of the run.
+locked again when the run ends. The same button shows next to a locked event you went into, and under each
+locked merchant's or event's padlock on the choice screen before you pick it: press it and that one is allowed for the
+rest of the run.
 
 A bypass is never used by itself, so buying a card you didn't realise was locked can't waste one - you decide.
 Unused bypasses wait for later runs, and the header (top left) always shows how many you have. Like a trap, each bypass

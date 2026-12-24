@@ -21,7 +21,7 @@ from . import follower, padlocks, screens
 from .padlocks import Padlock
 from .data import HEROES
 from .shop_guide import ShopGuide
-from .theme import (ACCENT, BONE, DIM, FG, FLAMES, FONT, LOCKED_X, MUTED, OUTLINE, SEVERITY, TRAP_BG, TRAP_TITLE,
+from .theme import (ACCENT, BONE, BUFF_BG, DIM, FG, FLAMES, FONT, LOCKED_X, MUTED, OUTLINE, SEVERITY, TRAP_BG, TRAP_TITLE,
                     WARN)
 from .tracker import Tracker, check_bar
 
@@ -112,6 +112,7 @@ REVEAL_TICKS = 3  # ...and at least this many fade rounds (Tk handles waiting wi
 # between), so a busy moment can't use the time up before it's painted
 PADLOCK = 56  # the mark's size
 MIN_PADLOCK = 24  # real pixels, however small the window
+BYPASS_HEIGHT = 0.6  # a Use Bypass button under a locked event's padlock: as wide as the padlock, this share as tall
 PADLOCK_KEY = "#010203"  # the padlock window's see-through colour
 SKULL_SHARE = 0.78  # the Sell Trap skull: this share of its round tile (draw_padlock)
 MIN_GAME_WINDOW = 100  # a client area smaller than this is minimised or not laid out yet
@@ -159,6 +160,7 @@ class Toast(NamedTuple):
     trap: bool = False
     cards: tuple = ()  # the pictures it shows, by key (cards, merchants, events, "item-<id>", "hero:<name>")
     good: bool = False  # a good unlock's: on a drifting rainbow
+    buff: bool = False  # a Trap Shield's or Lock Bypass's: yellow (theme.BUFF_BG)
 
 
 def load_strip(path: Optional[str]) -> Optional[tuple]:
@@ -520,10 +522,10 @@ class Overlay:
         self.commands.put(("guide_toggle", None))
 
     def toast(self, text: str, warning: bool = False, trap: bool = False, cards: Sequence[str] = (),
-              good: bool = False) -> None:
+              good: bool = False, buff: bool = False) -> None:
         """A pop-up, queued (toast_seconds says how long each shows). trap: a Sell Trap's colours. cards: the
         pictures it shows, by key (Toast.cards). good: a big unlock's, on a drifting rainbow (draw_toast_background)."""
-        self.commands.put(("toast", Toast(text, None, warning, trap, tuple(cards), good)))
+        self.commands.put(("toast", Toast(text, None, warning, trap, tuple(cards), good, buff)))
 
     def show_menu_covered(self, covered: bool) -> None:
         """One of the game's own screens is open over the menu (or not): picked up every HOVER_MS by the Tk thread,
@@ -557,6 +559,7 @@ class Overlay:
     def _run(self) -> None:
         try:
             import tkinter as tk
+            screens.handle_scaling_ourselves()  # before any window: Windows must never stretch ours
             root = tk.Tk()
         except Exception:  # no tkinter, or Tk can't start (no display, broken Tcl): no windows at all
             self.available = False
@@ -662,7 +665,7 @@ class _Screen:
             on_art=lambda guid: overlay.commands.put(("art", guid)),
             on_closed=lambda: overlay.commands.put(("redraw", None)),
             on_close_click=lambda: overlay.commands.put(("guide_toggle", None)))
-        self.tracker = Tracker(tk, root, lambda: self.layout["screen"])
+        self.tracker = Tracker(tk, root, lambda: self.layout["screen"], picture=self.toast_picture)
         self.handlers: Dict[str, Callable] = {
             "art": self.new_art,
             "board": lambda value: self.guide and self.guide.show_offer(value),
@@ -851,8 +854,15 @@ class _Screen:
         alphas = [alpha for alpha, _why in looks]
         self.trace_padlocks(looks)
         for i, alpha in enumerate(alphas):
+            padlock = self.padlocks[i]
             if i >= len(self.padlock_alphas) or self.padlock_alphas[i] != alpha:
-                self.padlocks[i].attributes("-alpha", alpha)
+                padlock.attributes("-alpha", alpha)
+            # a Use Bypass button takes clicks only while solid; faded or hidden, like a padlock, clicks go through
+            passing = not (self.locks[i].kind == "bypass" and alpha >= padlocks.SOLID)
+            if passing != padlock.passing:
+                padlock.passing = passing
+                if padlock.winfo_ismapped():
+                    screens.pass_clicks(padlock, passing)
         self.padlock_alphas = alphas
 
     def trace_padlocks(self, looks: List[tuple]) -> None:
@@ -952,7 +962,8 @@ class _Screen:
             if show and padlock.state() != "normal":
                 padlock.deiconify()
                 padlock.lift()
-                screens.click_through(padlock)  # the card under it must stay clickable, tooltip and all
+                # the card under it must stay clickable, tooltip and all - but a solid Use Bypass button takes them
+                screens.pass_clicks(padlock, padlock.passing)
             elif not show and padlock.state() == "normal":
                 padlock.withdraw()
         if raised:
@@ -1279,7 +1290,8 @@ class _Screen:
         place = toast_place(plan["strip"], layout["right"], layout["window"], height, needed, plan["bounds"])
         if plan["top"] is not None:  # on the strip: the resting box's top, whatever its height
             place = (place[0], plan["top"], place[2], height)
-        bg = TRAP_BG if toast.trap else SEVERITY["critical" if toast.warning else "ok"]
+        bg = TRAP_BG if toast.trap else SEVERITY["critical"] if toast.warning else BUFF_BG if toast.buff else \
+            SEVERITY["ok"]
         width = place[2] - 2 * (PAD + BORDER)
         frame, show = self.swap(self.toast_box, bg)
         draw_toast_background(tk, frame, width, inner, bg, toast.good).pack()
@@ -1412,6 +1424,7 @@ class _Screen:
         while len(self.padlocks) < len(self.locks):
             self.padlocks.append(self.new_padlock())
         for padlock, lock in zip(self.padlocks, self.locks):
+            padlock.bypass = lock.bypass  # what its button uses a bypass on (kind "bypass"; the window is reused)
             if padlock.drawn_size != (size, lock.marker, lock.kind):
                 self.draw_padlock(padlock, size, lock.marker, lock.kind)
         self.padlocks_wanted = len(self.locks)
@@ -1480,6 +1493,9 @@ class _Screen:
         screens.never_focus(padlock)
         padlock.canvas = self.tk.Canvas(padlock, bg=PADLOCK_KEY, highlightthickness=0, bd=0)
         padlock.canvas.pack(fill="both", expand=True)
+        padlock.canvas.bind("<Button-1>", lambda _e, p=padlock: self.click_bypass(p))
+        padlock.bypass = None
+        padlock.passing = True  # clicks go through to the game (a Use Bypass button takes them while solid)
         padlock.drawn_size = 0
         padlock.attributes("-alpha", 0.0)  # until apply_padlock_alphas says otherwise
         return padlock
@@ -1500,6 +1516,12 @@ class _Screen:
                 canvas.create_image(s // 2, s // 2, image=logo)
             else:  # no logo file: the letters
                 canvas.create_text(s // 2, s // 2, text="AP", fill="black", font=(FONT, -max(10, s // 3), "bold"))
+        elif kind == "bypass":  # a button, never see-through inside (the key colour only around it)
+            height = max(MIN_PADLOCK // 2, round(s * BYPASS_HEIGHT))
+            canvas.configure(height=height)
+            canvas.create_rectangle(1, 1, s - 1, height - 1, fill=ACCENT, outline=OUTLINE, width=2)
+            canvas.create_text(s // 2, height // 2, text="Use\nBypass", fill="black", justify="center",
+                               font=(FONT, -max(10, round(height * 0.36)), "bold"))  # text never under 10 px
         elif kind == "sell_trap":
             from .tracker import icon_image
             canvas.create_oval(1, 1, s - 1, s - 1, fill=TRAP_BG, outline=OUTLINE, width=max(2, s // 20))
@@ -1509,6 +1531,11 @@ class _Screen:
         else:
             padlock_shape(canvas, 0, 0, s)
         padlock.drawn_size = (s, marker, kind)
+
+    def click_bypass(self, padlock) -> None:
+        """A Use Bypass button under a locked event's padlock was clicked (only a solid one takes clicks)."""
+        if padlock.bypass and not padlock.passing and self.overlay.on_bypass:
+            self.overlay.on_bypass(padlock.bypass)
 
     def ap_logo(self, s: int):
         """Archipelago's own logo (its data/icon.png, shipped with every Archipelago - nothing of ours, nothing
@@ -1588,6 +1615,7 @@ class _Screen:
         the first one, still waiting, is drawn once its last picture is in (render_toasts)."""
         if self.guide:
             self.guide.refresh(guid)
+        self.tracker.art_ready(guid)  # an open card packs list
         for toast in self.state["toasts"]:
             if guid in toast.cards and toast._replace(expires=None) in self.toast_sizes:
                 self.toast_picture(guid, self.toast_sizes[toast._replace(expires=None)])

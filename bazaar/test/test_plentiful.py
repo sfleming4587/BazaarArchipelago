@@ -10,7 +10,7 @@ import unittest
 from BaseClasses import ItemClassification
 
 from ..data import CARDS_BY_NAME
-from ..items import ENCOUNTERS_BY_ITEM, EXPEDITION_TICKETS, PACKS_BY_ITEM, TICKET_ITEMS, item_name_to_id
+from ..items import ENCOUNTERS_BY_ITEM, EXPEDITION_TICKETS, LOCK_BYPASS_ID, PACKS_BY_ITEM, TICKET_ITEMS, item_name_to_id
 from ..options import ExpeditionTicketUnlocks, LegendaryItems, PlentifulItems, option_presets
 from .bases import ALL_HEROES, BazaarTestBase
 from .test_client import ClientTestBase
@@ -75,9 +75,8 @@ class TestPlentifulTakesCardSlots(BazaarTestBase):
     options = {**ALL, "plentiful_items": True, "locked_cards_percent": 100}
 
     def test_no_filler_and_every_copy_fits(self) -> None:
-        from ..items import FILLER_ITEMS
         names = [i.name for i in self.pool_items()]
-        self.assertFalse([n for n in names if n in FILLER_ITEMS])
+        self.assertFalse([i for i in self.pool_items() if i.classification == ItemClassification.filler])
         self.assertEqual(names.count(EXPEDITION_TICKETS), 6)
 
 
@@ -91,8 +90,8 @@ class TestSpareCopyPopUps(ClientTestBase):
         self.ctx.slot = 1
         self.ctx.slot_data["lock_items"] = [item_name_to_id[EXPEDITION_TICKETS]]
         self.ctx.slot_data["expedition_ticket_unlocks"] = "progressive"
-        # a filler first: index 0 is the full list resent on connect, which never pops up
-        self.ctx.items_received = [NetworkItem(item_name_to_id["Spare Change"], 1, 1, 0)]
+        # another item first: index 0 is the full list resent on connect, which never pops up
+        self.ctx.items_received = [NetworkItem(LOCK_BYPASS_ID, 1, 1, 0)]
         self.ctx.items_received += [NetworkItem(item_id, 1, 1, 0) for _ in range(earlier + 1)]
         self.ctx.on_package("ReceivedItems", {"index": earlier + 1, "items": [NetworkItem(item_id, 1, 1, 0)]})
         return [c.args[0] for c in self.ctx.overlay.toast.call_args_list]
@@ -120,7 +119,7 @@ class TestSpareCopyPopUps(ClientTestBase):
         self.ctx.overlay = mock.Mock()
         self.ctx.slot = 1
         self.ctx.slot_data["lock_items"] = [cutlass]
-        self.ctx.items_received = [NetworkItem(item_name_to_id["Spare Change"], 1, 1, 0)] + \
+        self.ctx.items_received = [NetworkItem(LOCK_BYPASS_ID, 1, 1, 0)] + \
             [NetworkItem(cutlass, 1, 1, 0)] * 2
         self.ctx.on_package("ReceivedItems", {"index": 2, "items": [NetworkItem(cutlass, 1, 1, 0)]})
         call = self.ctx.overlay.toast.call_args

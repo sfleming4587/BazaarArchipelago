@@ -64,7 +64,12 @@ LOADING_SECONDS = 120
 SNAPSHOT_GRACE = 10.0  # a snapshot failing this long in a row turns the reader off (see Reader.snapshot)
 GEAR_SEARCH_SECONDS = 30.0  # a missing settings gear is searched for at most this often (find_gear)
 INPUT_SEARCH_SECONDS = 30.0  # a gone input manager is searched for again at once, then at most this often (menu_layers)
-ART_SHOWN = 0.9  # an event card's art at least this big (of full size) counts as there (unity.art_scale)
+# An event or level-up option's art counts as there at least this share of the biggest it has been seen
+# (unity.art_scale): it shrinks to 0 under the stash and pops back. Relative, not absolute (2026-11-20): an absolute
+# 0.9 never let the Shiny! orb's padlock show on the owner's other PC (the orb's kind has no art field: _visuals, proven 2026-11-26) - the
+# orb art's own size is unknown, and EncounterController pulses and hover-scales it, so its own biggest is its full
+# size. Half, so a hover-grown biggest (hoveredScaleMultiplier) never hides it at rest
+ART_SHOWN = 0.5
 CARD_MIN_HEIGHT = 0.05  # a card shrunk below this (of the game window's height) isn't there: no padlock on a sliver
 STRIP_SECONDS = 0.5  # the pop-ups' strip is read at most this often (its anchors don't move; ~0.7 ms a read)
 UI_HOLD_SECONDS = 0.1  # a ui() read that fails part-way: the last good one stands this long (see Reader.ui)
@@ -82,6 +87,11 @@ MONSTER_FIGHT = "Combat"  # a monster or event fight; a PvP fight is "PVPCombat"
 OFFER_SOCKETS = ("opponentItemSockets", "opponentSkillSockets")
 # The event options on a choice screen: a List of EncounterSocketController (recorded 2026-10-15); same rules
 EVENT_SOCKETS = "_opponentBoardSocketControllers"
+# What sits in an offer socket is placed as a card (its Rig and BoxCollider) only for these controller types (and
+# their subclasses, CardController's in TheBazaarRuntime.dll); anything else - an EncounterController, a
+# RewardController - is placed like an event option, at its art's centre (2026-11-20: a level-up's Shiny! orb sat in
+# an offer socket on the owner's other PC and never got its padlock)
+CARD_CONTROLLERS = ("ItemController", "SkillController")
 # A right-clicked monster shows its board in the tooltip's MonsterBoardTooltip (recorded 2026-10-15, its items' rects
 # matched the owner's video to the pixel). Read only for a monster's card - never a PvP opponent's (they have their
 # own view, and the reader never looks at other players).
@@ -617,6 +627,12 @@ class Mono:
         return m.ptr(vtable + self.off["method_array"] + 8 * count)
 
 
+def art_drawn(art: Optional[float], biggest: float) -> bool:
+    """An event or level-up option's art (unity.art_scale: None if it has none) is drawn: above 0 and at least
+    ART_SHOWN of the biggest it has been seen."""
+    return art is None or art > 0 and art >= ART_SHOWN * biggest
+
+
 # --- the reader ---------------------------------------------------------------------------------------------------
 
 class Reader:
@@ -629,6 +645,8 @@ class Reader:
         self.offers_now: Tuple[Optional[str], frozenset] = (None, frozenset())  # (screen, offer ids), last snapshot
         self.camera: tuple = ()  # the cards' camera, last read (see _card_rects)
         self.camera_native = 0  # ...the camera object itself (positions reads its matrix afresh)
+        self.controller_types: Dict[int, bool] = {}  # class -> placed as a card (CARD_CONTROLLERS)
+        self.art_biggest: Dict[str, float] = {}  # each event/level-up option's biggest art seen (ART_SHOWN)
         # what the last ui() placed each card by: card -> ("box", rig, box collider) or ("point", art transform),
         # native addresses - so positions() can place just those cards again, cheaply
         self.tracks: Dict[str, tuple] = {}
@@ -688,6 +706,8 @@ class Reader:
         self.gear_button: tuple = ()  # (dialog, its class, the button's Transform, its canvas): find_gear
         self.gear_searched = -GEAR_SEARCH_SECONDS
         self.input_searched = -INPUT_SEARCH_SECONDS  # when the input manager was last searched for
+        self.menu_display = self.menu_display_class = 0  # the main menu's hero display (menu_hero)
+        self.menu_display_searched = -INPUT_SEARCH_SECONDS
 
     def _learn_prefs(self) -> Optional[int]:
         """Where PlayerPreferences keeps its data (a static), or None if this game version doesn't match."""
@@ -728,6 +748,48 @@ class Reader:
             return self._get(stack, "_size") if stack else None
         except Exception:
             return None
+
+    def menu_hero(self) -> Optional[str]:
+        """The hero shown on the main menu, by the game's code (EHero, "Hero8" for The Dragons); None if it can't be
+        read. ⚠️ Patch 1.0.13638 (2026-12-23) stopped logging a picked hero ("Changing EHero"), so this is the menu
+        panel's source. The game keeps one HeroSelectDisplay per screen that shows a hero; the main menu's is the one
+        its own screenToDisplaySkinFor says "MainMenu" (read live: Karnok, the one MainMenuBaseView shows). Nothing
+        static points to it, so it's found by a search (~6 s) and kept while it lives, like menu_layers' input
+        manager; a gone one is searched for again at most every INPUT_SEARCH_SECONDS."""
+        if not self.memory:
+            return None
+        mono, m = self.mono, self.memory
+        try:
+            if not self._menu_display_alive() and time.monotonic() - self.menu_display_searched >= INPUT_SEARCH_SECONDS:
+                self.menu_display_searched = time.monotonic()
+                self.menu_display_class = next(c for c in mono.classes(mono.images["TheBazaarRuntime"])
+                                               if mono.name(c) == "HeroSelectDisplay")
+                vtable = m.ptr(m.ptr(self.menu_display_class + mono.off["class_runtime_info"]) + 8)
+                self.menu_display = next((obj for obj in (m.find_pointer(vtable) if vtable else [])
+                                          if mono.klass(obj) == self.menu_display_class and self._menu_display(obj)), 0)
+            return self.menu_hero_now()
+        except Exception:
+            return None
+
+    def menu_hero_now(self) -> Optional[str]:
+        """menu_hero without ever searching (cheap enough for the client's fast loop): None until a search found the
+        main menu's hero display, or once it's gone."""
+        try:
+            return self._get(self.menu_display, "_selectedHero") if self._menu_display_alive() else None
+        except Exception:
+            return None
+
+    def _menu_display_alive(self) -> bool:
+        """The main menu's hero display found earlier is still that object (the game may replace it)."""
+        return bool(self.memory and self.menu_display and self.mono.klass(self.menu_display) == self.menu_display_class
+                    and self._menu_display(self.menu_display))
+
+    def _menu_display(self, obj: int) -> bool:
+        """A live main-menu hero display: tagged MainMenu by the game, and not destroyed. ⚠️ Owner's screenshot
+        2026-12-23: after a run the game builds a new menu; the old display lingers with the old hero, still tagged
+        and "shown", until it's collected - only its native object is gone (m_CachedPtr 0, read live: old Karnok 0,
+        new Mak set)."""
+        return self._get(obj, "screenToDisplaySkinFor") == "MainMenu" and bool(self._get(obj, "m_CachedPtr"))
 
     def board_open(self) -> Optional[bool]:
         """Is the game showing a run's board? False on the main menu - even with a run open behind "Resume": the
@@ -772,6 +834,31 @@ class Reader:
                     if (m.i32(entry) or -1) >= 0 and (m.read(entry + 16, 1) or b"\0")[0] == 1:
                         excluded.add(m.mono_string(m.ptr(entry + 8)))
             return HeroPrefs(bool(self._get(data, "_randomHeroEnabled")), frozenset(excluded))
+        except Exception:
+            return None
+
+    def run_hero(self) -> Optional[str]:
+        """The hero of the run the game holds now, by the game's own code (EHero: "Mak", "Hero8" for The Dragons);
+        None if it can't be read. ⚠️ Patch 1.0.13638 (2026-12-23) stopped logging "Changing EHero", so memory is the
+        only place that says it. After a run ends the game may keep that run here: ask only while a run is going."""
+        return self._run_value("Player", "Hero")
+
+    def run_mode(self) -> Optional[str]:
+        """The play mode of the run the game holds now (EPlayMode: "Unranked", "Ranked", "Tournament"); None if it
+        can't be read. Same caveat as run_hero: only while a run is going."""
+        return self._run_value("PlayMode")
+
+    def _run_value(self, *path: str):
+        """A value of Data.<Run>, following `path`'s fields; None if anything on the way can't be read."""
+        if not self.memory:
+            return None
+        try:
+            value = self.memory.ptr(self.statics["<Run>k__BackingField"])
+            for name in path:
+                if not value:
+                    return None
+                value = self._get(value, name)
+            return value
         except Exception:
             return None
 
@@ -999,11 +1086,15 @@ class Reader:
         # is checked against the screen read now too (review 2026-11-09)
         fight_source = self._offer_sockets(board, OFFER_SOCKETS[0]) \
             if state == MONSTER_FIGHT and self._state_now() == MONSTER_FIGHT else 0
+        offer_sources = sources[len(fields):]
         sources.append(fight_source)
         sockets_lists = [(s, self.memory.i32(s + 0x18) or 0, s) for s in sources if s]  # arrays: length, items
         events = self._offer_sockets(board, EVENT_SOCKETS) if state not in FIGHTS and offered else 0
         if events:  # a List: _items, _size
             sockets_lists.append((self._get(events, "_items"), self._get(events, "_size") or 0, None))
+            if len(self.art_biggest) > len(offered):  # only the options on screen now
+                self.art_biggest = {card: v for card, v in self.art_biggest.items() if card in offered}
+        seen = set()  # offered cards found in a socket list (the rest: _search_missing)
         for items, count, source in sockets_lists:
             for i in range(min(count, 20) if items else 0):
                 try:
@@ -1013,6 +1104,7 @@ class Reader:
                         continue
                     data = self._get(controller, "CardData")
                     card = self._instance_id(data)
+                    seen.add(card)
                     if not card or source not in sources[:len(fields)] and source != fight_source \
                             and card not in offered:
                         continue
@@ -1024,18 +1116,19 @@ class Reader:
                         matrix = unity.camera_matrix(read, camera) or ()
                         self.camera = matrix or self.camera
                         self.camera_native = camera if matrix else self.camera_native
-                    if source is None:  # an event option: no Rig of its own, its socket moves (flips with the stash)
+                    option = source is None or source in offer_sources and not self._card_shaped(controller)
+                    if option:  # an event option: no Rig of its own, its socket moves (flips with the stash)
                         # ⚠️ unverified that an option's controller has the camera: then the last one seen (the
                         # camera doesn't move between screens as far as we've seen)
                         matrix = matrix or self.camera
                         transform = unity.transform_of(read, self._native(socket))
                         own = unity.transform_of(read, self._native(controller))
-                        visuals = self._follow(controller, ("cardVisuals",))  # EncounterController's art
+                        visuals = self._visuals(controller)  # EncounterController's art; none on a Shiny! orb's kind
                         art = unity.art_scale(read, unity.object_transform(read, visuals))
                         # drawn: the socket and the option itself on (a level-up orb switches itself off under the
-                        # stash; its socket stays on), and its art near full size (recorded 2026-11-12)
-                        there = unity.shown(read, transform) and unity.shown(read, own) \
-                            and (art is None or art >= ART_SHOWN)
+                        # stash; its socket stays on), and its art near its full size (recorded 2026-11-12; ART_SHOWN)
+                        biggest = self.art_biggest[card] = max(self.art_biggest.get(card, 0.0), art or 0.0)
+                        there = unity.shown(read, transform) and unity.shown(read, own) and art_drawn(art, biggest)
                         placed = unity.world(read, transform) if matrix and there else None
                         facing = placed and unity.faces_camera(matrix, placed)  # the socket says which way it faces
                         art_transform = unity.transform_of(read, self._native(controller)) if facing else 0
@@ -1063,7 +1156,182 @@ class Reader:
                         tracks[card] = ("box", rig, collider)
                 except Exception:  # this one card is mid-change (dissolving, sold, pooled): only it goes unplaced
                     continue  # this read - one bad card used to throw the whole read away (2026-11-12, F1)
+        missing = tuple(sorted(offered - seen)) if offered and state not in FIGHTS else ()
+        self._search_missing(missing, state)  # a level-up option in no socket list (the Shiny! orb, 2026-11-25)
+        self._place_found(out, tracks, offered, matrix or self.camera)
         return out
+
+    def _place_found(self, out: dict, tracks: dict, offered: frozenset, matrix) -> None:
+        """Options the search found outside every socket list (_search_missing, a level-up's Shiny! orb on the owner's
+        other PC, 2026-11-25), placed as event options are: at their art's centre, while switched on, their art
+        drawn and facing you. Only card controllers are kept by the search (CardController and its kinds: board
+        cards, whose place comes from the camera like every other)."""
+        found = self.__dict__.setdefault("found_options", {})
+        for card in [c for c in found if c not in offered]:  # gone from the screen: forgotten
+            del found[card]
+        for card, controller in found.items():
+            if card in out or not matrix:
+                continue
+            try:
+                read = self.memory.read
+                own = unity.transform_of(read, self._native(controller))
+                visuals = self._visuals(controller)
+                art = unity.art_scale(read, unity.object_transform(read, visuals)) if visuals else None
+                biggest = self.art_biggest[card] = max(self.art_biggest.get(card, 0.0), art or 0.0)
+                placed = unity.world(read, own) if unity.shown(read, own) and art_drawn(art, biggest) else None
+                point = unity.project(matrix, placed[0]) if placed and unity.faces_camera(matrix, placed) else None
+                if point:
+                    out[card] = (point[0], point[1], point[0], point[1])
+                    tracks[card] = ("point", own)
+            except Exception:  # mid-change this read: unplaced this read only
+                continue
+
+    def _visuals(self, controller: int) -> int:
+        """An option's art (EncounterController.cardVisuals), 0 when its kind has none: then it's placed without the
+        art-size check (art_drawn(None)). 2026-11-26 (owner's other PC): the Shiny! orb sat in the events list and the
+        missing field threw its whole read away, silently - no padlock (proven fixed in game 2026-11-26)."""
+        try:
+            return self._follow(controller, ("cardVisuals",))
+        except ReaderOff:
+            return 0
+
+    def _card_shaped(self, controller: int) -> bool:
+        """Is this controller an item or a skill (CARD_CONTROLLERS, or a subclass)? Remembered per class."""
+        klass = self.mono.klass(controller)
+        known = self.controller_types.get(klass)
+        if known is None:
+            c, known = klass, False
+            while c and not known:
+                known = self.mono.name(c) in CARD_CONTROLLERS
+                c = self.mono.parent(c)
+            self.controller_types[klass] = known
+        return known
+
+    def _search_missing(self, missing: tuple, state: Optional[str]) -> None:
+        """A level-up option in none of the socket lists read (the Shiny! orb on the owner's other PC, 2026-11-25).
+        For an EncounterStep option ("ste_" ids) missing on a level-up: first where one was found before this session
+        (found_paths: a few reads, so its padlock comes as the screen opens); else, once it has been missing a
+        second, walk the board's objects from the transition breadth first (fields, arrays, lists; 4 deep, 0.3 s /
+        8000 objects at most) for its card. A board card found (a CardController or a kind of it) is placed from then on
+        (_place_found). Fields the reader may never read (blocked) are skipped. The walk runs once per screen."""
+        wanted = {c for c in missing if c.startswith("ste_")} if state == "LevelUp" else set()
+        found_options = self.__dict__.setdefault("found_options", {})
+        wanted -= set(found_options)
+        now = time.monotonic()
+        due = self.__dict__.setdefault("search_due", [None, 0.0, False])
+        if not wanted:
+            if not missing:
+                due[:] = [None, 0.0, False]
+            return
+        m = self.memory
+        paths = self.__dict__.setdefault("found_paths", set())
+
+        def card_of(obj: int) -> Tuple[Optional[str], int]:
+            """A socket's or controller's card - or the card's own data object, held by whatever field it is."""
+            for holder in ("CardController", None):
+                try:
+                    controller = self._get(obj, holder) if holder else obj
+                    if controller:
+                        return self._instance_id(self._get(controller, "CardData")), controller
+                except Exception:
+                    continue
+            try:
+                return self._instance_id(obj), obj
+            except Exception:
+                return None, 0
+
+        def elements(obj: int) -> Optional[List[int]]:
+            name = self.mono.name(self.mono.klass(obj)) or ""
+            if name.endswith("[]"):
+                return [m.ptr(obj + 0x20 + 8 * i) for i in range(min(m.i32(obj + 0x18) or 0, 64))]
+            if name.startswith("List`"):
+                items, size = self._get(obj, "_items"), self._get(obj, "_size") or 0
+                return [m.ptr(items + 0x20 + 8 * i) for i in range(min(size, 64))] if items else []
+            return None
+
+        def field_value(obj: int, wanted_name: str) -> int:
+            c = self.mono.klass(obj)
+            while c:
+                for name, offset, static, _code, _data in self.mono.fields(c):
+                    if name == wanted_name and not static:
+                        return m.ptr(obj + offset)
+                c = self.mono.parent(c)
+            return 0
+
+        def keep(card: str, controller: int) -> bool:
+            if self.mono.is_a(controller, "CardController"):
+                found_options[card] = controller
+                return True
+            return False
+
+        transition = m.ptr(self.ui_paths["statics"]["<TransitionIn>k__BackingField"])
+        for steps in paths:  # where one was found before: straight there
+            try:
+                obj = transition
+                for name, index in steps:
+                    obj = field_value(obj, name) if obj else 0
+                    if obj and index is not None:
+                        items = elements(obj) or []
+                        obj = items[index] if index < len(items) else 0
+                card, controller = card_of(obj) if obj else (None, 0)
+                if card in wanted and keep(card, controller):
+                    wanted.discard(card)
+            except Exception:
+                continue
+        if not wanted:
+            return
+        if due[0] != tuple(sorted(wanted)):
+            due[:] = [tuple(sorted(wanted)), now, False]
+            return
+        if due[2] or now - due[1] < 1.0:
+            return
+        due[2] = True
+        started = time.perf_counter()
+        visited = set()
+
+        queue = [(transition, (), 0)]  # breadth first: the nearest objects first, so the budget can't cut them off
+
+        def walk(obj: int, steps: tuple, depth: int) -> None:
+            c = self.mono.klass(obj)
+            while c:
+                for name, offset, static, code, _data in self.mono.fields(c):
+                    if static or code not in (0x12, 0x1C, 0x1D, 0x15):  # class, object, array, generic
+                        continue
+                    # level-ups only (this search runs on nothing else): "opponent" is the game's word for the offer
+                    # side there, and no other player is involved - owner 2026-11-25: "Yes, level-ups only"; every
+                    # other blocked word stays unread
+                    offer_side = not blocked(name.lower().replace("opponent", ""))
+                    if blocked(name) and name not in ALLOWED_NAMES and not offer_side:
+                        continue
+                    value = m.ptr(obj + offset)
+                    if not value or value in visited:
+                        continue
+                    visited.add(value)
+                    try:
+                        items = elements(value)
+                        for i, item in enumerate(items if items is not None else [value]):
+                            if not item:
+                                continue
+                            here = steps + ((name, i if items is not None else None),)
+                            card, controller = card_of(item)
+                            if card in wanted and keep(card, controller):  # a board card: placed from here on
+                                paths.add(here)
+                            if depth >= 4:
+                                continue
+                            if items is None:  # the object itself, its own fields next
+                                queue.append((item, here, depth + 1))
+                            elif item not in visited:  # an element of an array or list
+                                visited.add(item)
+                                queue.append((item, here, depth + 1))
+                    except Exception:
+                        continue
+                c = self.mono.parent(c)
+
+        try:
+            while queue and time.perf_counter() - started < 0.3 and len(visited) < 8000:
+                walk(*queue.pop(0))
+        except Exception:  # a half-made object: the walk ends here this screen
+            pass
 
     def _monster_board(self, tooltip: int, card: int) -> Tuple[Tuple[str, Optional[str], tuple], ...]:
         """The items on a right-clicked monster's board, while its view is on: (key, template guid, rect)."""

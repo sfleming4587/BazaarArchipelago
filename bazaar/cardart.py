@@ -32,9 +32,10 @@ from typing import Callable, Dict, Iterable, List, NamedTuple, Optional, Tuple
 from .data import CARDS_BY_GUID, Card
 from .theme import LOCKED_X
 
-ART_SET = "card-art-7"  # the picture set in data/card-art.zip; also its cache folder (4: 12 blank
+ART_SET = "card-art-8"  # the picture set in data/card-art.zip; also its cache folder (4: 12 blank
 # pictures replaced; 5: every picture 192 px tall; 6: item symbols centred again, 2026-11-12; 7: Small/Large
-# paintings squeezed whole into the card like the game, not cropped, 2026-11-13)
+# paintings squeezed whole into the card like the game, not cropped, 2026-11-13; 8: patch 1.0.13638's 10 new cards
+# and Shiny!'s new id, every card re-read from the game, 2026-12-23)
 # Legendary, owner 2026-10-07: "a bright vibrant red, with a tinge of gold" - warmer than theme.LOCKED_X's crimson
 TIER_COLORS = {"Bronze": "#cd7f32", "Silver": "#c0c0c0", "Gold": "#ffd700", "Diamond": "#7fe7ff",
                "Legendary": "#ff4510"}

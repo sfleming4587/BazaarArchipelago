@@ -76,3 +76,18 @@ class TestSellTrapIntoPvP(TestSellTraps):
         lines = self.ctx.overlay.show_locked.call_args.args[1]
         self.assertFalse([line for line in lines if isinstance(line, tuple)])  # no Use Bypass button
 
+
+    def test_unblock_confirm_lifts_a_run_lost_to_a_sell_trap(self) -> None:
+        """Owner 2026-11-26: a Sell Trap picked the Tiny World Ticket, used up on day 10 (gone with no sell line), the
+        run locked at the PvP fight and "/unblock confirm" didn't lift it - the forfeit was never cleared. The escape
+        hatch clears it, and the checks held back meanwhile go out."""
+        from ..client import BazaarCommandProcessor
+        self.trapped_on_day_2()
+        self.play(DayReached(3), self.PVP, PvPFought(3, True))
+        self.assertIn("INTO A PVP FIGHT", self.ctx.blocked_reason())
+        self.assertEqual(self.ctx.run.get("withheld"), [pvp_location("Vanessa", 3)])  # refused at the fight
+        with mock.patch.object(self.ctx, "send_checks") as send, mock.patch("Utils.async_start"):
+            BazaarCommandProcessor(self.ctx)("/unblock confirm")
+        self.assertIsNone(self.ctx.blocked_reason())
+        send.assert_called_once_with([pvp_location("Vanessa", 3)])  # ...sent now, as after a Lock Bypass
+        self.assertEqual(self.ctx.run.get("withheld"), [])

@@ -19,11 +19,11 @@ import threading
 import time
 from typing import Callable, Dict, Iterable, List, Optional, Set, Tuple
 
-from . import screens
+from . import frameless, screens
 from .cardart import TIER_COLORS, CardArt, card_shape, frame_offset
 from .data import CARDS_BY_GUID, ENCOUNTERS, HEROES, MERCHANT_DATA, SHOP_CARDS, TIERS
 from .merchants import deals_any_hero, possible_stock
-from .theme import ACCENT, DIM, FG, FONT, GOOD, LOCKED_X, WARN, WINDOW_BG
+from .theme import ACCENT, DIM, FG, GOOD, LOCKED_X, WARN, WINDOW_BG, font
 
 TILE_BG = "#1d1a24"  # a card with no picture
 
@@ -38,6 +38,8 @@ HEADER_RESERVE = 170  # header text width left for the Locked only and X buttons
 SAVE_DELAY_MS = 500  # while you drag it, its position is saved once you stop, not on every move
 FILTER_DELAY_MS = 250  # typing in the search box redraws once you pause
 DEFAULT_WIDTH = 300
+HEADER_LEAST = 60  # px the title always keeps beside the buttons (it wraps below that)
+LIST_LEAST = 80  # px of card list the resize corner always leaves below the filters (smallest)
 WARM_MS, WARM_BUDGET = 25, 0.004  # warm(): at most 4 ms of picture building every 25 ms
 MAX_SHOWN = 300  # pictures drawn at once; more than that and the filters are needed (Tk slows down)
 
@@ -98,15 +100,17 @@ def _saved_rect(value) -> Optional[tuple]:
     return None
 
 
-def rows_of(widths: List[int], room: int) -> List[Tuple[int, List[int]]]:
+def rows_of(widths: List[int], room: int, dpi: int = screens.BASE_DPI) -> List[Tuple[int, List[int]]]:
     """Cells of these widths, left to right, in rows of `room` px - laid out like justified text (owner, 2026-11-10:
     "Think of it similar to how text looks in a book"): a row takes every cell that fits with MIN_GAP between them;
     then, unless it's the last row, its gaps grow evenly until its first cell touches the left edge and its last the
     right. The last row (and a row of one) stays on the left with the normal gap, or less if that's all that fits.
-    Returns [(cells in the row, the gaps between them)]; never a gap under MIN_GAP, nothing for no cells."""
+    Returns [(cells in the row, the gaps between them)]; never a gap under MIN_GAP, nothing for no cells. dpi: the
+    gaps' scaling (screens.px)."""
+    min_gap, normal_gap = screens.px(MIN_GAP, dpi), screens.px(NORMAL_GAP, dpi)
     rows: List[List[int]] = []
     for width in widths:
-        if rows and sum(rows[-1]) + width + MIN_GAP * len(rows[-1]) <= room:
+        if rows and sum(rows[-1]) + width + min_gap * len(rows[-1]) <= room:
             rows[-1].append(width)
         else:
             rows.append([width])  # also a cell wider than the room: on its own, it can't be helped
@@ -117,9 +121,9 @@ def rows_of(widths: List[int], room: int) -> List[Tuple[int, List[int]]]:
             laid.append((1, []))
             continue
         last = number == len(rows) - 1
-        gap = min(NORMAL_GAP, free // spaces) if last else free // spaces
+        gap = min(normal_gap, free // spaces) if last else free // spaces
         extra = 0 if last else free - gap * spaces  # the odd pixels, one each to the first gaps
-        laid.append((len(row), [max(MIN_GAP, gap + (k < extra)) for k in range(spaces)]))
+        laid.append((len(row), [max(min_gap, gap + (k < extra)) for k in range(spaces)]))
     return laid
 
 
@@ -138,9 +142,14 @@ class ShopGuide:
                  on_art: Callable[[str], None], on_closed: Callable[[], None],
                  on_close_click: Optional[Callable[[], None]] = None) -> None:
         self.tk, self.guide_file, self.on_closed = tk, guide_file, on_closed
+        self.art_cache_dir, self.on_art, self.root = art_cache_dir, on_art, root
         close_click = on_close_click or self.close
-        self.art = CardArt(art_cache_dir, CARD_HEIGHT, on_ready=on_art, frames=True)  # rarity frames, 2026-11-13
-        self.art.preload(SHOP_CARDS)
+        # everything is sized for the scaling of the monitor it's on (screens.dpi_at; owner 2026-11-30: the same
+        # size on every monitor, like Edge): fonts are named Tk fonts, resized in place; paddings are kept in `scaled`
+        self.dpi = screens.dpi_at(area[0] + area[2] // 2, area[1] + area[3] // 2)
+        self.fonts: Dict[tuple, object] = {}
+        self.scaled: List[tuple] = []
+        self.art = self.new_art()
         saved = self._load()
         self.hidden = bool(saved.get("hidden"))
         self.locked_only = bool(saved.get("locked_only"))  # show only the cards you may not buy
@@ -168,30 +177,34 @@ class ShopGuide:
         self.width = DEFAULT_WIDTH
         self.pending_reflow = None
         self.name_widths: Dict[str, int] = {}
-        from tkinter import font as tkfont
-        self.name_font = tkfont.Font(root=root, family=FONT, size=8)
+        self.name_font = self.font(8)
         self.drawn = None  # what's on screen, so a redraw that changes nothing is skipped
 
         win = self.win = tk.Toplevel(root)
         win.title("Item Guide - The Bazaar")
         win.configure(bg=WINDOW_BG)
         win.attributes("-topmost", True)
-        win.attributes("-toolwindow", True)  # a small title bar with only X: nothing to minimise it by
+        frameless.make_frameless(win, ACCENT)  # dragged by its top row, resized by its corner (frameless.py)
         win.geometry(screens.geometry(area))
         win.withdraw()  # the overlay shows it, only while the game (or one of its windows) is in front
         win.protocol("WM_DELETE_WINDOW", close_click)
         screens.never_focus(win)  # showing it again (e.g. alt-tab back) must not take the keyboard from the game
 
-        top = tk.Frame(win, bg=WINDOW_BG)
+        top = self.top = tk.Frame(win, bg=WINDOW_BG)
         top.pack(fill="x")
-        tk.Button(top, text="X", command=close_click, bg=WINDOW_BG, fg=ACCENT, relief="flat", padx=6).pack(
-            side="right")
+        close = tk.Button(top, text="X", command=close_click, bg=WINDOW_BG, fg=ACCENT, relief="flat",
+                          font=self.font(9))
+        self.sized(close, padx=6)
+        close.pack(side="right")
         self.only = tk.Button(top, text=self.only_label(), command=self.toggle_locked_only, bg=WINDOW_BG, fg=ACCENT,
-                              relief="flat", padx=6)
+                              relief="flat", font=self.font(9))
+        self.sized(self.only, padx=6)
         self.only.pack(side="right")
-        self.header = tk.Label(top, bg=WINDOW_BG, fg=ACCENT, font=(FONT, 12, "bold"), anchor="w", padx=10, pady=6,
-                               justify="left", wraplength=area[2] - HEADER_RESERVE, text="Item Guide")
+        self.header = tk.Label(top, bg=WINDOW_BG, fg=ACCENT, font=self.font(12, "bold"), anchor="w",
+                               justify="left", wraplength=area[2] - self.px(HEADER_RESERVE), text="Item Guide")
+        self.sized(self.header, padx=10, pady=6)
         self.header.pack(side="left", fill="x")
+        frameless.drag_by(win, top, self.header, on_done=self.follow_monitor)
         self.build_filters(win)
         self.canvas = tk.Canvas(win, bg=WINDOW_BG, highlightthickness=0)
         scroll = tk.Scrollbar(win, orient="vertical", command=self.canvas.yview)
@@ -201,41 +214,60 @@ class ShopGuide:
         win.bind("<MouseWheel>", lambda e: self.canvas.yview_scroll(-1 if e.delta > 0 else 1, "units"))
         self.canvas.bind("<Configure>", self.on_resize)
         win.bind("<Configure>", self.on_moved)
+        frameless.resize_grip(tk, win, (WINDOW_BG, ACCENT), self.smallest)
+
+    def smallest(self) -> tuple:
+        """The least the resize corner lets it shrink to, measured on this PC (fonts differ): its widest filter row
+        and its X and Locked only buttons side by side, and every row's height plus LIST_LEAST of list."""
+        self.win.update_idletasks()  # a row that just changed (a new hero, a filter) is measured as it is now
+        rows = [r for r in self.win.pack_slaves() if r.winfo_class() == "Frame"]
+        buttons = sum(w.winfo_reqwidth() for w in self.top.pack_slaves() if w is not self.header)
+        border = 2 * int(self.win.cget("highlightthickness"))
+        width = max([r.winfo_reqwidth() for r in rows if r is not self.top] + [buttons + self.px(HEADER_LEAST)]) \
+            + border
+        return width, sum(r.winfo_reqheight() for r in rows) + self.px(LIST_LEAST) + border
 
     def build_filters(self, win) -> None:
         """Search on its own line (the window is narrow), then Size and Rarity, then Hero and Merchant."""
         tk = self.tk
         from tkinter import ttk
-        label = dict(bg=WINDOW_BG, fg=FG, font=(FONT, 9))
+        label = dict(bg=WINDOW_BG, fg=FG, font=self.font(9))
         self.filters = {key: tk.StringVar(win, ANY) for key in ("size", "tier", "hero", "merchant")}
         self.filters["text"] = tk.StringVar(win, "")
-        line = tk.Frame(win, bg=WINDOW_BG, padx=8)
+        line = self.sized(tk.Frame(win, bg=WINDOW_BG), padx=8)
         line.pack(fill="x")
         tk.Label(line, text="Search", **label).pack(side="left")
-        self.search = tk.Entry(line, textvariable=self.filters["text"], font=(FONT, 10))
-        self.search.pack(side="left", fill="x", expand=True, padx=(4, 0))
+        self.search = tk.Entry(line, textvariable=self.filters["text"], font=self.font(10))
+        self.search.pack(side="left", fill="x", expand=True)
+        self.sized(self.search, "pack", padx=(4, 0))
         # The guide never takes the keyboard from the game (never_focus) - except while you type in here.
         self.search.bind("<Button-1>", self.start_typing)
         for key in ("<Return>", "<Escape>", "<FocusOut>"):
             self.search.bind(key, self.stop_typing)
-        line = tk.Frame(win, bg=WINDOW_BG, padx=8, pady=4)
+        line = self.sized(tk.Frame(win, bg=WINDOW_BG), padx=8, pady=4)
         line.pack(fill="x")
         for key, title, values in (("size", "Size", (ANY, *SIZES)), ("tier", "Rarity", (ANY, *TIERS))):
             tk.Label(line, text=title, **label).pack(side="left")
             menu = tk.OptionMenu(line, self.filters[key], *values)
-            menu.configure(font=(FONT, 9), highlightthickness=0, padx=2, pady=0)
-            menu.pack(side="left", padx=(2, 6))
-        line = tk.Frame(win, bg=WINDOW_BG, padx=8)
-        line.pack(fill="x", pady=(0, 4))
+            menu.configure(font=self.font(9), highlightthickness=0, pady=0)
+            self.sized(menu, padx=2)
+            menu.pack(side="left")
+            self.sized(menu, "pack", padx=(2, 6))
+        line = self.sized(tk.Frame(win, bg=WINDOW_BG), padx=8)
+        line.pack(fill="x")
+        self.sized(line, "pack", pady=(0, 4))
         tk.Label(line, text="Hero", **label).pack(side="left")
         menu = tk.OptionMenu(line, self.filters["hero"], ANY, *HEROES)
-        menu.configure(font=(FONT, 9), highlightthickness=0, padx=2, pady=0)
-        menu.pack(side="left", padx=(2, 6))
+        menu.configure(font=self.font(9), highlightthickness=0, pady=0)
+        self.sized(menu, padx=2)
+        menu.pack(side="left")
+        self.sized(menu, "pack", padx=(2, 6))
         tk.Label(line, text="Merchant", **label).pack(side="left")
         merchant = self.merchant_box = ttk.Combobox(line, textvariable=self.filters["merchant"], state="readonly",
                                                     height=20, values=[MERCHANT_NAMES.get(m, ANY) for m in MERCHANT_CHOICES],
-                                                    width=12, font=(FONT, 9))
-        merchant.pack(side="left", fill="x", expand=True, padx=(2, 0))
+                                                    width=12, font=self.font(9))
+        merchant.pack(side="left", fill="x", expand=True)
+        self.sized(merchant, "pack", padx=(2, 0))
         # picking a merchant (or walking into one) puts the Hero filter back to its default for that merchant
         self.filters["merchant"].trace_add("write", lambda *_: self.reset_hero())
         for var in self.filters.values():
@@ -280,7 +312,7 @@ class ShopGuide:
         if self.moved_to or self.strip == (rect, monitor):
             return
         self.strip = (rect, monitor)
-        self.header.configure(wraplength=rect[2] - HEADER_RESERVE)
+        self.header.configure(wraplength=rect[2] - self.px(HEADER_RESERVE))
         if self.win.winfo_ismapped():
             self.place_on_screen(monitor)
 
@@ -300,6 +332,64 @@ class ShopGuide:
         finally:
             self.placing = False
         self.fitted = self.win.geometry()
+        self.set_dpi(screens.dpi_of(self.win), resize=False)  # placed by us: its size is already right there
+
+    def follow_monitor(self) -> None:
+        """Let go after a drag: on a monitor with other scaling, everything is resized to it - the window too, so it
+        looks the same size there, like any other app (owner 2026-11-30)."""
+        if self.win.winfo_ismapped():
+            self.set_dpi(screens.dpi_of(self.win), resize=True)
+
+    # --- scaling ----------------------------------------------------------------------------------------------
+
+    def px(self, size: float) -> int:
+        return screens.px(size, self.dpi)
+
+    def font(self, points: int, *style: str):
+        """A named Tk font of FONT at this scaling, shared by everything using that size and style."""
+        key = (points, style)
+        if key not in self.fonts:
+            from tkinter import font as tkfont
+            family, size = font(points, self.dpi)[:2]
+            self.fonts[key] = tkfont.Font(root=self.root, family=family,
+                                          size=size, weight="bold" if "bold" in style else "normal")
+        return self.fonts[key]
+
+    def sized(self, widget, where: str = "config", **sizes):
+        """Give a widget's padding (`where`: its own "config", or its "pack" options) in 100%-scaling pixels; kept
+        so set_dpi can redo it. Returns the widget."""
+        self.scaled.append((widget, where, sizes))
+        self.apply_size(widget, where, sizes)
+        return widget
+
+    def apply_size(self, widget, where: str, sizes: dict) -> None:
+        values = {k: tuple(self.px(n) for n in v) if isinstance(v, tuple) else self.px(v) for k, v in sizes.items()}
+        (widget.configure if where == "config" else widget.pack_configure)(**values)
+
+    def new_art(self) -> CardArt:
+        art = CardArt(self.art_cache_dir, self.px(CARD_HEIGHT), on_ready=self.on_art, frames=True)  # 2026-11-13
+        art.preload(SHOP_CARDS)
+        return art
+
+    def set_dpi(self, dpi: int, resize: bool) -> None:
+        """Everything again at this scaling: fonts, paddings, card pictures (made at the new height from the game's
+        art, so they stay sharp) and, if `resize`, the window itself by the same ratio."""
+        if dpi == self.dpi:
+            return
+        ratio, self.dpi = dpi / self.dpi, dpi
+        for (points, _style), named in self.fonts.items():
+            named.configure(size=font(points, dpi)[1])
+        for widget, where, sizes in self.scaled:
+            self.apply_size(widget, where, sizes)
+        self.art.shutdown()
+        self.art = self.new_art()
+        self.photos.clear()
+        self.name_widths.clear()
+        self.to_warm.clear()
+        if resize:
+            self.win.geometry(f"{round(self.win.winfo_width() * ratio)}x{round(self.win.winfo_height() * ratio)}")
+        self.header.configure(wraplength=max(self.px(HEADER_LEAST), self.win.winfo_width() - self.px(HEADER_RESERVE)))
+        self.render(force=True)
 
     def on_moved(self, event) -> None:
         # <Configure> also fires for child widgets and for our own placing: only the player moving it counts
@@ -418,14 +508,14 @@ class ShopGuide:
         canvas, tags = self.canvas, (tag, tag + "pic")
         photo = self.picture(card, locked)
         if photo is not None:  # in its rarity's frame, which reaches a little past the card (cardart.FRAMES)
-            dx, dy = frame_offset(card, CARD_HEIGHT)
+            dx, dy = frame_offset(card, self.art.height)
             canvas.create_image(x + dx, y + dy, image=photo, anchor="nw", tags=tags)
             return
-        width, height = card_shape(card, CARD_HEIGHT)
+        width, height = card_shape(card, self.art.height)
         canvas.create_rectangle(x + 1, y + 1, x + width - 2, y + height - 2, fill=TILE_BG, width=3,
                                 outline=LOCKED_X if locked else TIER_COLORS.get(card.tier, DIM),
                                 tags=tags + ("placeholder",))
-        canvas.create_text(x + width / 2, y + height / 2, text="no\npicture", fill=DIM, font=(FONT, 7),
+        canvas.create_text(x + width / 2, y + height / 2, text="no\npicture", fill=DIM, font=self.font(7),
                            justify="center", tags=tags)
 
     def refresh(self, guid: str) -> None:
@@ -449,6 +539,9 @@ class ShopGuide:
         self.pending_reflow = None
         if width != self.width and self.header.winfo_exists():
             self.width = width
+            # the title wraps to what the buttons leave of the new width, or a narrower guide pushed X off its edge
+            self.header.configure(wraplength=max(self.px(HEADER_LEAST), self.win.winfo_width()
+                                                 - self.px(HEADER_RESERVE)))
             self.render(force=True)
 
     def cell_width(self, card, border: int) -> int:
@@ -456,9 +549,9 @@ class ShopGuide:
         159 names have one wider than a Small card, 2026-11-10), plus its frame."""
         key = card.guid
         if key not in self.name_widths:
-            self.name_widths[key] = max(self.name_font.measure(word) for word in card.name.split()) + 4
+            self.name_widths[key] = max(self.name_font.measure(word) for word in card.name.split()) + self.px(4)
         # as wide as what's drawn: the card in its frame, which reaches a little past the card (2026-11-13)
-        return max(card_shape(self.art.drawn(card), CARD_HEIGHT)[0], self.name_widths[key]) + 2 * border
+        return max(card_shape(self.art.drawn(card), self.art.height)[0], self.name_widths[key]) + 2 * border
 
     # --- drawing ----------------------------------------------------------------------------------------------
 
@@ -467,27 +560,29 @@ class ShopGuide:
         wide as its slots like on the board, its name wrapped under it. Canvas items, not widgets: a few hundred
         cards draw in a blink. Returns the height under it."""
         canvas = self.canvas
-        title_id = canvas.create_text(6, y + 8, text=title, fill=color, font=(FONT, 11, "bold"), anchor="nw")
-        y = canvas.bbox(title_id)[3] + 2
+        title_id = canvas.create_text(self.px(6), y + self.px(8), text=title, fill=color, font=self.font(11, "bold"),
+                                      anchor="nw")
+        y = canvas.bbox(title_id)[3] + self.px(2)
         border = 0
         widths = [self.cell_width(card, border) for card in cards]
         queue = list(zip(cards, widths))
-        for count, gaps in rows_of(widths, self.width - 2 * ROW_PAD):
-            x, bottom = ROW_PAD, y
+        height, row_pad = self.art.height, self.px(ROW_PAD)
+        for count, gaps in rows_of(widths, self.width - 2 * row_pad, self.dpi):
+            x, bottom = row_pad, y
             for k in range(count):
                 card, width = queue.pop(0)
                 locked = card.guid in self.locked
                 self.cell_count += 1  # a unique tag per cell (counting the canvas's items each time cost ~O(n^2))
                 tag = f"cell{self.cell_count}"
-                top, inner = y + 3 + border, width - 2 * border
-                picture_x = x + border + (inner - card_shape(card, CARD_HEIGHT)[0]) / 2
+                top, inner = y + self.px(3) + border, width - 2 * border
+                picture_x = x + border + (inner - card_shape(card, height)[0]) / 2
                 self.draw_picture(tag, card, locked, picture_x, top)
                 self.cells.setdefault((card.guid, locked), []).append((tag, picture_x, top))
-                name = canvas.create_text(x + width / 2, top + CARD_HEIGHT, text=card.name, width=inner,
-                                          justify="center", anchor="n", font=(FONT, 8),
+                name = canvas.create_text(x + width / 2, top + height, text=card.name, width=inner,
+                                          justify="center", anchor="n", font=self.name_font,
                                           fill=DIM if locked else "#eeeeee", tags=tag)
                 cell_bottom = canvas.bbox(name)[3] + border
-                bottom = max(bottom, cell_bottom + 3)
+                bottom = max(bottom, cell_bottom + self.px(3))
                 x += width + (gaps[k] if k < len(gaps) else 0)
             y = bottom
         return y
@@ -545,7 +640,7 @@ class ShopGuide:
         y = 0.0
         for _key, title, color, cards in (b for b in wanted if b[3]):
             y = self.draw_section(y, title, color, cards)
-        self.canvas.configure(scrollregion=(0, 0, self.width, y + 6))
+        self.canvas.configure(scrollregion=(0, 0, self.width, y + self.px(6)))
         if filters_changed:
             self.canvas.yview_moveto(0)
 

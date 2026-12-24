@@ -130,3 +130,32 @@ class TestFollowerThread(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestFollowerScaling(unittest.TestCase):
+    """Review 2026-11-26 (any PC): the padlock mover thread handles scaling like the Tk thread, so a monitor not at
+    100% never moves padlocks to scaled spots."""
+
+    def test_the_thread_handles_scaling_itself(self) -> None:
+        import sys
+        import threading
+        if sys.platform != "win32":
+            self.skipTest("Windows only")
+        import ctypes
+        from ..follower import Follower
+        follower = Follower(lambda: None)
+        seen = []
+        user32 = ctypes.windll.user32
+        user32.GetThreadDpiAwarenessContext.restype = ctypes.c_void_p
+        user32.GetAwarenessFromDpiAwarenessContext.argtypes = [ctypes.c_void_p]
+        original = follower.woken.wait
+
+        def wait(*args):  # inside the thread, once run has started
+            seen.append(user32.GetAwarenessFromDpiAwarenessContext(user32.GetThreadDpiAwarenessContext()))
+            follower.stop()
+            return original(0)
+        follower.woken.wait = wait
+        thread = threading.Thread(target=follower.run)
+        thread.start()
+        thread.join(5)
+        self.assertEqual(seen[:1], [2])  # per-monitor aware

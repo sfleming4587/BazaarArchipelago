@@ -16,19 +16,23 @@ from ..memreader import Offer, Snapshot
 from .bases import BazaarTestBase
 from .test_client import ClientTestBase
 
-SHINY = "e286d583-65b1-4fc3-b76e-c182c5c34604"
+SHINY = "8f0ee98c-3d74-4879-ae38-ae6498cd6f0d"  # since patch 1.0.13638 (was e286d583-..., see items.LEVEL_UPS)
 SHINY_ITEM = "Level Up: Shiny!"
+SURPRISE_ITEM = "Level Up: Surprise Me"  # owner, 2026-12-23: its own lock, "exactly like 'Shiny!'"
+SURPRISE = "c5fa0273-22c1-472b-bac5-5fea9e9c44ca"  # one of its 24 versions (the owner's, 2026-12-23: 2 items + 2 skills)
 SHINY_ID = item_name_to_id[SHINY_ITEM]
 
 
 class TestTheItem(BazaarTestBase):
     def test_always_in_the_pool_labelled_as_a_level_up_and_a_power_item(self) -> None:
-        self.assertEqual(LEVEL_UP_ITEMS, [SHINY_ITEM])
+        self.assertEqual(LEVEL_UP_ITEMS, [SHINY_ITEM, SURPRISE_ITEM])
         self.assertEqual(LEVEL_UPS[0].guids, (SHINY,))
-        self.assertEqual(self.pool_names().count(SHINY_ITEM), 1)
-        self.assertIn(SHINY_ITEM, POWER_CAPS)
-        self.assertEqual(self.world.power, 7)  # 3 tickets + Legendary Items + 2 Event Rarity + Shiny!
-        self.assertIn(SHINY_ITEM, self.world.encounter_locks)
+        self.assertEqual(len(LEVEL_UPS[1].guids), 24)  # every Surprise Me version (patch 1.0.13638)
+        for item in (SHINY_ITEM, SURPRISE_ITEM):
+            self.assertEqual(self.pool_names().count(item), 1)
+            self.assertIn(item, POWER_CAPS)
+            self.assertIn(item, self.world.encounter_locks)
+        self.assertEqual(self.world.power, 8)  # 3 tickets + Legendary Items + 2 Event Rarity + Shiny! + Surprise Me
 
     def test_rainbow_for_every_power_item_and_never_a_lone_card_or_event(self) -> None:
         self.assertTrue(good_unlock(SHINY_ID))
@@ -81,6 +85,30 @@ class TestLikeALockedMerchant(ClientTestBase):
         locks = self.ctx.overlay.show_padlocks.call_args.args[0]
         self.assertEqual([lock.card for lock in locks], ["x_1"])
         self.assertEqual(locks[0].why, "Level Up: Shiny!")  # every one named (owner, 2026-11-12)
+
+    def test_surprise_me_padlocked_like_shiny_until_its_unlock_arrives(self) -> None:
+        """Owner, 2026-12-23: a Surprise Me level-up handed out a locked card with no lock on the option."""
+        self.ctx.slot_data["encounter_locks"].append(item_name_to_id[SURPRISE_ITEM])  # a seed lists both
+        self.play(RunStarted("Vanessa"), DayReached(2))
+        other = "1453be13-1d81-45ea-82a5-7d1ef35ec78b"  # Get Bronze item: a level-up event, never locked
+        screen = self.level_up((other, "EventEncounter"), (SURPRISE, "EncounterStep"))
+        self.ctx.handle_snapshot(screen)
+        locks = self.ctx.overlay.show_padlocks.call_args.args[0]
+        self.assertEqual([(lock.card, lock.why) for lock in locks], [("x_1", SURPRISE_ITEM)])
+        self.ctx.items_received.append(NetworkItem(item_name_to_id[SURPRISE_ITEM], 0, 0, 0))
+        self.ctx.memory = None  # a fresh read of the same screen
+        self.ctx.handle_snapshot(self.level_up((other, "EventEncounter"), (SURPRISE, "EncounterStep")))
+        self.assertEqual(self.ctx.overlay.show_padlocks.call_args.args[0], [])
+
+    def test_a_skills_only_surprise_me_warns_like_shiny_never_blocks_the_run(self) -> None:
+        """Review 2026-12-23: 5 of Surprise Me's 24 versions hand out only skills (no item offer), and picking one
+        while locked blocked the whole run - Shiny! only warns."""
+        self.ctx.slot_data["encounter_locks"].append(item_name_to_id[SURPRISE_ITEM])
+        skills_only = "e8985db3-ec79-4774-9360-4cade0c1a558"  # Pip - Surprise Me - 1 Gold Skill
+        self.play(RunStarted("Vanessa"), DayReached(2), EncounterEntered(skills_only))
+        self.assertIsNone(self.ctx.blocked_reason())
+        toasts = [c.args[0] for c in self.ctx.overlay.toast.call_args_list]
+        self.assertTrue(any("SURPRISE ME IS LOCKED" in t for t in toasts), toasts)
 
     def test_every_option_locked_lets_one_through(self) -> None:
         self.play(RunStarted("Vanessa"), DayReached(2))

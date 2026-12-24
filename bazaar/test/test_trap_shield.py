@@ -53,6 +53,20 @@ class TestShields(TestSellTraps):
         self.assertIsNotNone(self.ctx.blocked_reason())
         self.assertEqual(self.ctx.shields_ready(), 1)  # kept for the next trap
 
+    def test_buff_pop_ups_are_yellow_traps_red(self) -> None:
+        """Owner 2026-11-30: "Buff toast notification should be yellow instead of green, such as the traps being red"."""
+        from unittest import mock
+        self.ctx.overlay = mock.Mock()
+        self.play(RunStarted("Vanessa"), CardGained(self.ITEM.guid, "itm_a", False), DayReached(2))
+        self.receive_shield()
+        self.receive_trap()  # blocked by the shield: a buff's pop-up
+        self.receive_trap()  # lands: a trap's
+        calls = [(c.args[0], c.kwargs) for c in self.ctx.overlay.toast.call_args_list]
+        blocked = [k for text, k in calls if text.startswith("TRAP SHIELD blocked")]
+        landed = [k for text, k in calls if text.startswith("SELL TRAP")]
+        self.assertTrue(blocked and all(k.get("buff") for k in blocked), calls)
+        self.assertTrue(landed and all(k.get("trap") and not k.get("buff") for k in landed), calls)
+
     def test_a_trap_that_misses_keeps_the_shield(self) -> None:
         self.play(RunStarted("Vanessa"))  # holding nothing: the trap misses
         self.receive_shield()

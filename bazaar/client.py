@@ -29,7 +29,7 @@ from .data import (CARDS_BY_GUID, ENCOUNTER_OF, EVENT_NAMES, EVENTS, FIXED_SPAWN
 from .deathlink_lines import deathlink_message
 from .encounters import EVENT_KINDS, RARITY_STAGES, let_through, locked_events, rarity_bypasses
 from .items import (COUNTED_IDS, ENCOUNTER_UNLOCKS, EVENT_RARITY_ID, GAME, GOOD_UNLOCK_IDS, HERO_ITEM_IDS,
-                    LEGENDARY_ITEMS, LOCK_BYPASS_ID, SELL_TRAP_ID, SLOT_DATA_VERSION, TRAP_SHIELD_ID,
+                    LEGENDARY_ITEMS, LEVEL_UP_NAMES, LOCK_BYPASS_ID, PACKS_BY_ITEM, SELL_TRAP_ID, SLOT_DATA_VERSION, TRAP_SHIELD_ID,
                     UNLOCK_IDS,
                     hero_item, item_id_to_name, item_name_to_id, lock_items_by_hero, unlock_steps)
 from .locations import (WINS_TO_WIN, day_location, hero_checks, hero_needs, location_name_to_id,
@@ -37,13 +37,13 @@ from .locations import (WINS_TO_WIN, day_location, hero_checks, hero_needs, loca
 from .logparser import (DEFAULT_LOG_PATH, PREV_LOG, HeroSelected, CardGained, CardSold, CardTransformed, DayReached,
                         EncounterEntered,
                         EncounterLeft, FightStarted, GameVersion, LogParser, LogTailer, MonsterFought, PvPFought,
-                        RunEnded, RunStarted, UnrecognizedRun, log_session)
+                        RunEnded, RunStarted, UNKNOWN_HERO, UnrecognizedRun, log_session)
 from .memreader import NeedsAdmin, NotReady, Reader, ReaderOff, Snapshot, game_pid
 from .merchants import possible_stock
 from .options import CreatedItems
 from .overlay import FILE_ONLY
 from .padlocks import Padlock
-from .tracker import TrackedCheck, hero_order
+from .tracker import TrackedCheck, TrackedPack, hero_order
 
 POLL_SECONDS = 0.1  # how often the game's log is looked at (a size check when nothing's new). Was 0.5 until owner
 # 2026-10-15: the menu's hero panel took a moment to follow a hero pick (recorded: 0.5-0.75 s with the overlay's wait)
@@ -60,6 +60,12 @@ NO_SCREEN_HOLD = 0.7  # a shop read that comes back "no screen" keeps the padloc
 STATE_WRITER = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="bazaar state")  # save_state
 GC_FREEZE_AFTER = 10  # seconds after start: the client window, overlay and data are built (freeze_startup_objects)
 MEMORY_RETRY = (5, 30)  # seconds before trying the reader again: game not running yet / a check failed
+# seconds the log waits for the reader's first look at the game before catching up: a run already going needs its
+# hero from memory (Reader.run_hero). The game not running or still loading answers at once.
+FIRST_LOOK_WAIT = 15
+# Play modes outside Archipelago (owner, 2026-12-23: "Ranked is fine, it plays the same as the unranked version, NO
+# TOURNAMENTS"): such a run is treated like no run at all. The game's EPlayMode names (read live 2026-12-23).
+OUTSIDE_MODES = ("Tournament",)
 STATE_FILE = "bazaar_client_state.json"
 
 NOT_CONNECTED = ("NOT CONNECTED to your multiworld - click Connect at the top of the Bazaar Client (or type "
@@ -74,7 +80,7 @@ NOT_CONNECTED_SETTINGS = {"heroes": [], "starting_hero": "", "max_day": 15, "pvp
                  "heroes_required": 1, "lock_items": [], "expedition_ticket_unlocks": "progressive",
                  "sizeinator_unlock": "with_tiny_world_ticket", "death_link": False, "death_link_amnesty": 0,
                  "death_links_before_concede": 1, "death_links_same_run": False, "sell_trap_days": 2,
-                 "logic": {"day_10": 0, "last_day": 0, "diamond": 0, "legendary": 0}, "power_items": 0,
+                 "logic": {"day_10": 0, "last_day": 0, "gold": 0, "diamond": 0, "legendary": 0}, "power_items": 0,
                  "death_link_on_concede": False, "encounter_locks": [], "event_rarity": 0,
                  "slot_data_version": SLOT_DATA_VERSION, "exempt_expeditions": True, "created_items": 0}
 
@@ -314,11 +320,18 @@ class BazaarContext(CommonContext):
         self.hero_prefs = None  # memreader.HeroPrefs: Random on/off and its exclusions, None if unreadable
         self.menu_layers: Optional[int] = None  # the game's own screens open on the menu (memreader.menu_layers)
         self.menu_hero: Optional[str] = None  # hero picked on the hero-select screen, while not in a run
+        self.reader: Optional[Reader] = None  # watch_memory's reader (None: not started, e.g. not on Windows)
+        self.first_look = asyncio.Event()  # watch_memory's first try at the game is over (FIRST_LOOK_WAIT)
         self.room_seed = ""  # CommonClient never sets seed_name, so the saved state is keyed on this instead
         self.log_session: Optional[str] = None  # which game session the log being read is from (see log_session)
         # created items (judge_created): what transforms became comes from memory; cards with no log line are spawns
         self.pending_transforms: Dict[str, float] = {}  # new instance -> when the log said so
         self.unexplained: Dict[str, tuple] = {}  # instance with no log line yet -> (first seen, event you were in)
+        # your board + stash as memory last read them (instance -> template), None while it can't (reader off, a fight):
+        # a Sell Trap only picks what's proven held (owner, 2026-11-30)
+        self.board_read: Optional[Dict[str, str]] = None
+        self.trap_missing: Dict[str, float] = {}  # a trap's item memory stopped seeing -> since when
+        self.trap_waiting = False  # a received Sell Trap waits for a board read (said once)
         self.fight_transforms: Dict[str, tuple] = {}  # new instance -> (old instance, when): kept or undone? (memory)
         self.recent_sold: list = []  # (when, guid): a fixed spawn's source may already be sold (Temporary Shelter)
         self.sold_rewards: list = []  # [when, cards still to explain] for each sale that hands out rewards (sold_reward)
@@ -379,11 +392,12 @@ class BazaarContext(CommonContext):
                 elif item.item == TRAP_SHIELD_ID and args.get("index", 0) > 0:
                     self.event("Trap Shield received: it blocks the next trap you receive.")
                     self.toast(f"{self.got(item.player)} a TRAP SHIELD{self.sender(item.player)}!",
-                               cards=self.item_pictures(TRAP_SHIELD_ID))
+                               cards=self.item_pictures(TRAP_SHIELD_ID), buff=True)
                 elif item.item == LOCK_BYPASS_ID and args.get("index", 0) > 0:
-                    self.event("Lock Bypass received: use it on a locked card you're holding (the button next to it).")
+                    self.event("Lock Bypass received: use it on a locked card you're holding (the button next to it), or on "
+                       "a locked merchant or event before you pick it (the button under its padlock).")
                     self.toast(f"{self.got(item.player)} a LOCK BYPASS{self.sender(item.player)}! Use it on a locked "
-                               f"card you're holding.", cards=self.item_pictures(LOCK_BYPASS_ID))
+                               f"card you're holding.", cards=self.item_pictures(LOCK_BYPASS_ID), buff=True)
             self.refresh_held()
             self.refresh_padlocks()  # an unlock takes its padlock and Item Guide entry away at once, on any screen
             self.receive_traps()
@@ -443,7 +457,13 @@ class BazaarContext(CommonContext):
     def make_gui(self):
         ui = super().make_gui()
         ui.base_title = "Archipelago The Bazaar Client"
-        return ui
+
+        class BazaarManager(ui):
+            def on_start(self) -> None:
+                super().on_start()
+                from kivy.clock import Clock
+                Clock.schedule_once(lambda _dt: bring_to_front(), 0)
+        return BazaarManager
 
     # --- persistence --------------------------------------------------------------------------------------------
 
@@ -598,7 +618,8 @@ class BazaarContext(CommonContext):
 
     def event_name(self, guid: str) -> str:
         known = EVENTS.get(guid) or OFFER_DATA.get(guid)  # a level-up event (Shiny!) is an offer, not a map event
-        return known["name"] if known else "that event"
+        # ...or a lockable level-up's version that hands out no items (5 of Surprise Me's 24: skills only)
+        return known["name"] if known else LEVEL_UP_NAMES.get(guid, "that event")
 
     def use_bypass(self, guid: str) -> None:
         """The "Use Bypass" button next to a locked card you're holding: that card (its copies and upgrades too) is
@@ -613,20 +634,27 @@ class BazaarContext(CommonContext):
             kept = self.run.pop("forfeit")
             self.run.setdefault("bypassed", []).extend(g for g in kept["cards"] if g not in self.run["bypassed"])
             self.event(f"Lock Bypass used: this run counts again ({', '.join(kept['names'])} allowed).")
-            self.toast("LOCK BYPASS USED: this run counts again", cards=self.item_pictures(LOCK_BYPASS_ID))
+            self.toast("LOCK BYPASS USED: this run counts again", cards=self.item_pictures(LOCK_BYPASS_ID),
+                       buff=True)
             self.refresh_held()
             self.refresh_padlocks()
             self.update_status()
             return
-        if self.run.get("active") and self.bypasses_ready() > 0 and guid in self.run.get("event_blocks", []):
+        # a locked event: gone into already (blocking checks), or still on the choice screen - the button under its
+        # padlock (owner 2026-11-30: "before you even click on the event"); either way allowed for the rest of the run
+        if self.run.get("active") and self.bypasses_ready() > 0 and (guid in self.run.get("event_blocks", [])
+                                                                      or guid in self.run_locked_events()):
             self.bypasses_used += 1
-            self.run["event_blocks"].remove(guid)
+            if guid in self.run.get("event_blocks", []):
+                self.run["event_blocks"].remove(guid)
             self.run.setdefault("bypassed_events", []).append(guid)
             self.event(f"Lock Bypass used: {self.event_name(guid)} is allowed for the rest of this run.")
             self.toast(f"LOCK BYPASS USED: {self.event_name(guid)} is allowed for this run",
-                       cards=self.item_pictures(LOCK_BYPASS_ID) + (self.framed(guid),))
+                       cards=self.item_pictures(LOCK_BYPASS_ID) + (self.framed(guid),), buff=True)
             self.refresh_held()
+            self.refresh_padlocks()  # its padlock and button go
             self.update_status()
+            self.save_state()
             return
         if not self.run.get("active") or self.bypasses_ready() <= 0 or guid not in self.run.get("held", {}).values():
             self.event("That Lock Bypass doesn't apply any more (no bypass ready, or the card isn't held).")
@@ -635,7 +663,7 @@ class BazaarContext(CommonContext):
         self.run.setdefault("bypassed", []).append(guid)
         self.event(f"Lock Bypass used: {self.held_text(guid)} is allowed for the rest of this run.")
         self.toast(f"LOCK BYPASS USED: {CARDS_BY_GUID[guid].name} is yours for this run",
-                   cards=self.item_pictures(LOCK_BYPASS_ID) + (self.framed(guid),))
+                   cards=self.item_pictures(LOCK_BYPASS_ID) + (self.framed(guid),), buff=True)
         self.refresh_held()  # every copy of it you hold stops blocking checks
         self.refresh_padlocks()  # ...and the Item Guide shows it as allowed now
         self.update_status()
@@ -652,12 +680,24 @@ class BazaarContext(CommonContext):
         only if the previous session's log shows that run was left unfinished (the game resumes an unfinished
         run - you can't start another until it's over)."""
         saved = self.run
-        if not (saved.get("active") or saved.get("before_seed")) or saved.get("hero") != event.hero \
-                or not self.log_session:
+        # A hero nobody named (the log no longer says, and memory only knows the run going on: a run that's over
+        # arrives Unknown) is no different hero - review 2026-12-23: a tracked run resumed and finished while the
+        # client was closed lost its checks. Only a named, different hero says it's another run.
+        other_hero = event.hero not in (saved.get("hero"), UNKNOWN_HERO)
+        if not (saved.get("active") or saved.get("before_seed")) or other_hero or not self.log_session:
             return False
         if saved.get("log") == self.log_session:
             return saved.get("run_index") == event.index
         return event.index == 0 and run_left_open(os.path.join(os.path.dirname(self.log_path), PREV_LOG), saved)
+
+    def with_run_facts(self, event: RunStarted) -> RunStarted:
+        """The start of the run going on now, with its hero and play mode as the game's memory says (Reader.run_hero,
+        run_mode): the log stopped naming the hero in patch 1.0.13638 and never said the mode. What the log said
+        stays when memory can't tell. Only for the run going on now: memory knows nothing of runs that are over."""
+        code, mode = (self.reader.run_hero(), self.reader.run_mode()) if self.reader else (None, None)
+        if code or mode:
+            logger.info(f"Run from memory: hero {code}, mode {mode}", extra=FILE_ONLY)
+        return dataclasses.replace(event, hero=hero_of_code(code) if code else event.hero, mode=mode or event.mode)
 
     def handle_run_started(self, event: RunStarted) -> None:
         if self.resumes(event):
@@ -668,25 +708,22 @@ class BazaarContext(CommonContext):
             if not self.run.get("active"):  # the run from before this seed, resumed
                 self.wake_before_seed()
                 return
-            self.event(f"Resumed your {event.hero} run on day {self.run['day']}.")
+            self.event(f"Resumed your {self.run['hero']} run on day {self.run['day']}.")
             return
         if self.run.get("active"):
             self.event(f"Your previous {self.run['hero']} run ended while the client wasn't watching.")
-        counting = True
-        if event.hero == "Unknown":
-            self.notice("hero:?", "The client couldn't tell which hero this run is with, so it doesn't count.")
-        elif event.hero not in HEROES:
-            self.notice(f"hero:{event.hero}", f"{event.hero} is newer than this apworld, so it isn't part of this "
-                                              f"seed.")
-        if event.hero not in self.setting("heroes"):
-            self.event(f"CHECKS ARE BLOCKED: {event.hero} isn't part of this multiworld.", warning=True)
-            counting = False
-        elif not self.hero_unlocked(event.hero):
-            self.event(f"CHECKS ARE BLOCKED: {event.hero} IS LOCKED. Concede this run.", warning=True)
-            self.beep()
-            counting = False
-        else:
-            self.event(f"Started a run with {event.hero}. Good luck!")
+        # the game builds a new main menu after every run: the hero on it comes again from the new one (handle_menu_hero)
+        self.menu_hero = None
+        if event.mode in OUTSIDE_MODES:  # like no run at all: every handler waits for an active one
+            self.event(f"A {event.mode} run: it's outside Archipelago, so nothing in it counts (no checks, no "
+                       f"DeathLink, no locks).")
+            self.watched = {"log": self.log_session, "runs": event.index + 1}
+            self.run = {"active": False, "hero": event.hero, "mode": event.mode, "log": self.log_session,
+                        "run_index": event.index, "day_offset": 0}
+            self.update_status()
+            self.update_block_banner()
+            return
+        counting = self.judge_hero(event.hero)
         # "legal" = a hero you're allowed to play. Only legal runs send DeathLinks when lost; losing a
         # run you were told to concede shouldn't kill your friends.
         # A new run is a clean slate: nothing from an earlier run (held cards, DeathLink, PvP questions) carries over.
@@ -702,6 +739,37 @@ class BazaarContext(CommonContext):
         self.refresh_held()
         self.update_status()
         self.check_choice_screen(self.memory)  # the run's first choice can be in memory before the log starts it
+
+    def judge_hero(self, hero: str) -> bool:
+        """Does a run with this hero count? Says so (blocked: not in the seed, or locked - concede)."""
+        if hero == UNKNOWN_HERO:
+            self.notice("hero:?", "The client couldn't tell which hero this run is with, so it doesn't count yet.")
+        elif hero not in HEROES:
+            self.notice(f"hero:{hero}", f"{hero} is newer than this apworld, so it isn't part of this seed.")
+        if hero not in self.setting("heroes"):
+            self.event(f"CHECKS ARE BLOCKED: {hero} isn't part of this multiworld.", warning=True)
+            return False
+        if not self.hero_unlocked(hero):
+            self.event(f"CHECKS ARE BLOCKED: {hero} IS LOCKED. Concede this run.", warning=True)
+            self.beep()
+            return False
+        self.event(f"Started a run with {hero}. Good luck!")
+        return True
+
+    def adopt_run_hero(self, code: Optional[str]) -> None:
+        """A run that started with its hero Unknown (memory wasn't ready: the game still loading, the reader late)
+        gets it as soon as memory names it, judged like any run start (review 2026-12-23: it stayed Unknown, every
+        check blocked, for the whole run). What happened before that moment wasn't counted."""
+        if not code or not self.run.get("active") or self.run.get("hero") != UNKNOWN_HERO:
+            return
+        hero = hero_of_code(code)
+        logger.info(f"Run hero from memory, late: {code}", extra=FILE_ONLY)
+        counting = self.judge_hero(hero)
+        self.run.update(hero=hero, counting=counting, legal=counting)
+        self.refresh_held()
+        self.update_status()
+        self.update_block_banner()
+        self.save_state()
 
     def wake_before_seed(self) -> None:
         """The run that started before this seed's first connection is being played (resumed, or its log moved on):
@@ -772,12 +840,19 @@ class BazaarContext(CommonContext):
             return
         traps = [item for item in self.items_received if item.item == SELL_TRAP_ID]
         while self.traps_seen < len(traps):
+            if self.run.get("active") and self.board_read is None:  # wait for proof of what you hold (owner 2026-11-30)
+                if not self.trap_waiting:
+                    self.trap_waiting = True
+                    self.event("A Sell Trap arrived: it lands as soon as your board and stash can be read.")
+                break
+            self.trap_waiting = False
             self.traps_seen += 1
             sender = self.sender(traps[self.traps_seen - 1].player)
             if self.shields_ready() and self.trap_choices():  # a trap that would miss anyway keeps the shield
                 self.shields_used += 1
                 self.event(f"Trap Shield blocked a Sell Trap{sender}.")
-                self.toast(f"TRAP SHIELD blocked a Sell Trap{sender}!", cards=self.item_pictures(TRAP_SHIELD_ID))
+                self.toast(f"TRAP SHIELD blocked a Sell Trap{sender}!", cards=self.item_pictures(TRAP_SHIELD_ID),
+                           buff=True)
             else:
                 self.start_trap(sender)
         self.save_state()
@@ -788,10 +863,15 @@ class BazaarContext(CommonContext):
         return sum(item.item == TRAP_SHIELD_ID for item in self.items_received) - self.shields_used
 
     def trap_choices(self) -> list:
-        """What a trap could hit now: an item you hold that isn't a locked card (that one must be sold anyway, owner
-        2026-10-01) or already a trap's target. Empty out of a run: the trap misses."""
-        targeted = {t["instance"] for t in self.run.get("traps", [])} | set(self.run.get("held", {}))
-        return [i for i in self.run.get("inventory", {}) if i not in targeted] if self.run.get("active") else []
+        """What a trap could hit now: an item memory sees on your board or in your stash right now (owner, 2026-11-30:
+        "it has to be proven the item is still on the board" - the log alone kept a used-up Tiny World Ticket) that
+        isn't a locked card (that one must be sold anyway, owner 2026-10-01), already a trap's target, or a transform
+        still being judged. Empty out of a run or without a read: the trap misses."""
+        if not self.run.get("active") or self.board_read is None:
+            return []
+        targeted = {t["instance"] for t in self.run.get("traps", [])} | set(self.run.get("held", {})) \
+            | set(self.pending_transforms)
+        return [i for i in self.board_read if i not in targeted]
 
     def start_trap(self, sender: str = "") -> None:
         """Pick a random item the player holds; it must be sold by the end of the day before its deadline (trap_due).
@@ -802,7 +882,7 @@ class BazaarContext(CommonContext):
             self.toast(f"Sell Trap{sender} DODGED!", cards=self.item_pictures(SELL_TRAP_ID))
             return
         instance = random.choice(choices)
-        guid = self.run["inventory"][instance]
+        guid = self.board_read[instance]
         # after the day's PvP fight the day is over: it counts as hour 1 of the next (owner, 2026-11-10)
         day = self.run.get("day", 1) + (self.run.get("pvp_day") == self.run.get("day", 1))
         deadline = day + self.setting("sell_trap_days")
@@ -873,8 +953,13 @@ class BazaarContext(CommonContext):
         allowed = self.run.get("hero") in self.setting("heroes")  # a hero outside the seed never counts
         self.run.update(held={}, traps=[], deathlink_owed=False, counting=allowed, legal=allowed, concede_reason=None,
                         event_blocks=[])
+        # a run kept into a PvP fight too (owner 2026-11-26: a Sell Trap on a used-up Tiny World Ticket locked the run
+        # and /unblock left it locked); the checks it held back go out, as after a Lock Bypass
+        self.run.pop("forfeit", None)
         self.save_state()
         self.update_block_banner()
+        self.send_withheld()
+        self.refresh_padlocks()  # the burning skull and held-card padlocks go with their blocks
 
     def update_deathlink_notice(self) -> None:
         """The DEATHLINK notice: up for as long as the run that got it lasts, gone once it ends (owner, 2026-10-02:
@@ -1044,6 +1129,38 @@ class BazaarContext(CommonContext):
         self.beep()
         self.refresh_held()
 
+    def read_board(self, snapshot: Optional[Snapshot]) -> None:
+        """Keep board_read (what memory proves you hold) for the Sell Trap, land a trap that waited for it, and clear a
+        trap whose item memory hasn't seen for TRANSFORM_WAIT - used up, like a ticket (owner, 2026-11-30). A read
+        counts only off fights and when the Run read worked (level read in the same go; a failed read gives an empty
+        board, never proof the board is empty), and never for a saved run this game session hasn't resumed yet: while
+        the game loads it, memory shows an empty board (owner's log 2026-11-30: two traps dodged 4 s before "Resumed")."""
+        if snapshot is None or snapshot.state is None or snapshot.state in FIGHT_SCREENS or snapshot.level is None \
+                or self.run.get("active") and self.run.get("log") != self.log_session:
+            self.board_read = None
+            return
+        self.board_read = {i: g for _slot, g, i in snapshot.board + snapshot.stash if i and g}
+        if self.trap_waiting:
+            self.receive_traps()
+        if not self.run.get("active") or self.quiet:
+            return
+        now, traps = time.monotonic(), self.run.get("traps", [])
+        self.trap_missing = {i: t for i, t in self.trap_missing.items() if any(x["instance"] == i for x in traps)}
+        gone = []
+        for trap in traps:
+            if trap["instance"] in self.board_read:
+                self.trap_missing.pop(trap["instance"], None)
+            elif now - self.trap_missing.setdefault(trap["instance"], now) >= TRANSFORM_WAIT:
+                gone.append(trap)
+        if gone:
+            self.run["traps"] = [t for t in traps if t not in gone]
+            for trap in gone:
+                self.trap_missing.pop(trap["instance"], None)
+                self.event(f"Sell Trap done - {self.trap_target(trap)} is gone.")
+            self.update_block_banner()
+            self.save_state()
+            self.refresh_padlocks()
+
     def judge_created(self, snapshot: Optional[Snapshot]) -> None:
         """Created items from memory (owner, 2026-10-07; docs/CREATED-ITEMS.md). Your board and stash are compared
         with the log: a card no log line explains after SPAWN_GRACE was spawned by the game, and a transform's new
@@ -1194,6 +1311,7 @@ class BazaarContext(CommonContext):
             self.handle_encounter(self.encounter)
         self.check_run_lost(snapshot)
         self.judge_created(snapshot)
+        self.read_board(snapshot)
         if snapshot and self.slot_data and self.run.get("active") and self.run.get("resync") \
                 and snapshot.day and snapshot.victories is not None:
             self.run.pop("resync")
@@ -1275,9 +1393,11 @@ class BazaarContext(CommonContext):
             locked = self.run_locked_events()
             marks = self.check_markers(offers, snapshot.day or self.run.get("day", 1),
                                        snapshot.victories if snapshot.victories is not None else self.run.get("wins", 0))
+            shut = [(i, o) for i, o in enumerate(offers) if o.kind in EVENT_KINDS and o.template in locked]
+            buttons = [Padlock(card=o.instance, place=i, kind="bypass", bypass=o.template) for i, o in shut] \
+                if self.bypasses_ready() > 0 else []
             self.overlay.show_padlocks([Padlock(card=o.instance, place=i, why=self.event_locked_behind(o.template))
-                                        for i, o in enumerate(offers)
-                                        if o.kind in EVENT_KINDS and o.template in locked] + marks, reveal=new)
+                                        for i, o in shut] + buttons + marks, reveal=new)
             return
         items = items_on_screen(snapshot) if active else None
         if not items:
@@ -1376,7 +1496,9 @@ class BazaarContext(CommonContext):
         if not self.run.get("active") or event.guid not in self.run_locked_events():
             return
         name = self.event_name(event.guid)
-        if event.guid in MERCHANT_DATA or event.guid in OFFER_DATA:
+        # a lockable level-up (items.LEVEL_UPS) is judged like Shiny! whatever its version hands out (review
+        # 2026-12-23: Surprise Me's skill-only versions aren't item offers and blocked the whole run)
+        if event.guid in MERCHANT_DATA or event.guid in OFFER_DATA or event.guid in LEVEL_UP_NAMES:
             self.event(f"{name} is locked: anything you take here blocks checks until you sell it.", warning=True)
             self.toast(f"{name.upper()} IS LOCKED: anything you take here blocks checks", warning=True)
             return
@@ -1673,6 +1795,12 @@ class BazaarContext(CommonContext):
         if not self.slot_data:
             return data
         locked = self.locked_guids()
+        received = self.received_ids()
+        packs: Dict[str, list] = {}  # hero -> its card packs in this seed (owner 2026-11-30: shown on the tracker)
+        for item_id in self.setting("lock_items"):
+            pack = PACKS_BY_ITEM.get(item_id_to_name.get(item_id, ""))
+            if pack:
+                packs.setdefault(pack.hero, []).append(TrackedPack(pack.name, item_id in received, pack.cards))
         for hero in HEROES:
             if hero not in self.setting("heroes"):
                 data[hero] = {"in_seed": False, "unlocked": False, "checks": []}
@@ -1681,7 +1809,8 @@ class BazaarContext(CommonContext):
             unlocked = self.hero_unlocked(hero)
             # the same counts as the menu's hero panel (owner 2026-11-13: "the 0/n checks and how many cards unlocked
             # per character shown on the tracker as well")
-            data[hero] = {"in_seed": True, "unlocked": unlocked, **self.hero_counts(hero, states, locked), "checks": [
+            data[hero] = {"in_seed": True, "unlocked": unlocked, **self.hero_counts(hero, states, locked),
+                          "packs": packs.get(hero, []), "checks": [
                 TrackedCheck(check.kind, check.day, check.tier, check.name,
                              "done" if done else "red" if not unlocked else "green" if in_logic else "yellow")
                 for check, done, in_logic in states]}
@@ -1698,7 +1827,8 @@ class BazaarContext(CommonContext):
         if self.run.get("active") and not self.on_menu:  # on the menu: no run details (handle_on_menu)
             hero, day, max_day = self.run["hero"], self.run.get("day", 1), self.setting("max_day")
             return f"{hero}: day {day}/{max_day} · {goal}{self.bypass_text()}", False, False
-        if self.menu_hero and not self.run.get("active"):
+        if self.menu_hero and not self.run.get("active") and not self.board_open:  # a board up: no menu (a run
+            # that doesn't count - Tournament, from before the seed - is still a board, review 2026-12-23)
             playable = [h for h in self.setting("heroes") if self.hero_unlocked(h)]
             lines = ["HEROES YOU CAN PLAY  (checks done / in logic)"] if playable else ["No hero unlocked yet"]
             for hero in playable:
@@ -1772,6 +1902,15 @@ class BazaarContext(CommonContext):
     def handle_hero_selected(self, event: HeroSelected) -> None:
         self.menu_hero = event.hero
         self.update_status()
+
+    def handle_menu_hero(self, code: Optional[str]) -> None:
+        """The hero on the main menu as memory shows it (Reader.menu_hero): the menu panel's source since patch
+        1.0.13638 stopped logging picks. The log's pick (handle_hero_selected) stays as the second witness; None
+        (not found yet, or not on the menu) changes nothing."""
+        if code and hero_of_code(code) != self.menu_hero:
+            self.menu_hero = hero_of_code(code)
+            logger.info(f"Menu hero from memory: {code}", extra=FILE_ONLY)
+            self.update_status()
 
     def print_status(self) -> None:
         if not self.slot_data:
@@ -1887,6 +2026,8 @@ async def catch_up(ctx: BazaarContext, parser: LogParser, past: list) -> None:
     unseen = next((len(past) - len(events) for log, events in segments if log == session), len(past))
     run_start = max((i for i, e in enumerate(past) if isinstance(e, RunStarted)), default=None) \
         if parser.in_run else None
+    if run_start is not None:  # the run going on now: memory knows its hero
+        past[run_start] = ctx.with_run_facts(past[run_start])
     if run_start is None:
         loud = len(past)  # no run going: everything missed is quiet
     elif first:
@@ -1927,7 +2068,7 @@ async def catch_up(ctx: BazaarContext, parser: LogParser, past: list) -> None:
             # so ending it never sends a DeathLink.
             ctx.run.update(counting=False, legal=False,
                            concede_reason="- THIS RUN WAS OUTSIDE LOGIC WHEN THE CLIENT STARTED: CONCEDE IT")
-            ctx.event(f"Your {parser.hero} run was already outside logic when the client started ({reason}). "
+            ctx.event(f"Your {past[run_start].hero} run was already outside logic when the client started ({reason}). "
                       f"Concede it; no DeathLink will be sent.", warning=True)
             beep()
             ctx.update_block_banner()
@@ -1953,6 +2094,11 @@ async def watch_log(ctx: BazaarContext) -> None:
         try:
             await asyncio.sleep(1)  # let the initial ReceivedItems arrive before judging unlocks
             ctx.restart_watcher = False
+            if ctx.reader:  # a run already going gets its hero from memory (with_run_facts)
+                try:
+                    await asyncio.wait_for(ctx.first_look.wait(), FIRST_LOOK_WAIT)
+                except asyncio.TimeoutError:
+                    pass
             tailer, parser = LogTailer(ctx.log_path), LogParser(MERCHANT_DATA.keys())
             lines = tailer.read_new_lines() or []
             ctx.log_session = log_session(ctx.log_path)
@@ -1971,6 +2117,8 @@ async def watch_log(ctx: BazaarContext) -> None:
                 handled = False
                 for line in lines:
                     for event in parser.feed(line):
+                        if isinstance(event, RunStarted):  # a run starting now: memory knows its hero
+                            event = ctx.with_run_facts(event)
                         count_event(ctx)
                         await dispatch(ctx, event)
                         handled = True
@@ -2026,6 +2174,7 @@ async def watch_memory(ctx: BazaarContext) -> None:
     for this game session (no padlocks; the Item Guide still marks locked cards); it's only tried
     again when the game restarts (never re-engineered after a patch, owner 2026-09-30)."""
     reader, loop, said, asked_admin, said_tooltip = Reader(), asyncio.get_running_loop(), None, False, ""
+    ctx.reader = reader  # the run's hero (with_run_facts)
     if ctx.overlay:  # padlocks follow moving cards from where they are this instant (overlay follower.py)
         ctx.overlay.positions = reader.positions
     search = None  # a memory search running on a worker thread (see below)
@@ -2034,6 +2183,7 @@ async def watch_memory(ctx: BazaarContext) -> None:
             if not reader.attached():
                 ctx.handle_snapshot(None)
                 await loop.run_in_executor(None, reader.attach)
+                ctx.first_look.set()
                 logger.info("Memory reader: reading The Bazaar's shop.", extra=FILE_ONLY)
                 said = None
             for _ in range(SNAPSHOT_EVERY):
@@ -2047,26 +2197,30 @@ async def watch_memory(ctx: BazaarContext) -> None:
                 if offers_due(before, ctx.board_ui, ctx.memory):
                     break  # new cards are being dealt or flipped: what's on offer is read now, not up to 0.3 s later
                 ctx.handle_board_open(reader.board_open())
-                if not ctx.run.get("active"):  # the game's screens on the menu, every tick (no search: see below)
+                if not ctx.run.get("active") and not ctx.board_open:  # the menu's screens, every tick (no search)
                     layers = reader.menu_layers_now()
                     if layers is not None:
                         ctx.handle_menu_layers(layers)
+                    ctx.handle_menu_hero(reader.menu_hero_now())
                 # asyncio.sleep rounds up to Windows' ~15.6 ms tick (0.016 ran ~35 times a second, measured 2026-10-15);
                 # time.sleep doesn't, so the wait is done on a worker thread
                 await loop.run_in_executor(None, time.sleep, max(0.0, MEMORY_SECONDS - (time.perf_counter() - tick)))
             ctx.handle_snapshot(await loop.run_in_executor(None, reader.snapshot))
             ctx.handle_hero_prefs(reader.hero_prefs())
+            if ctx.run.get("active") and ctx.run.get("hero") == UNKNOWN_HERO:  # memory wasn't ready at the start
+                ctx.adopt_run_hero(reader.run_hero())
             # The memory searches (the settings gear, the menu's input manager: a few GB, 11 s measured 2026-11-12)
             # run beside the board reads, never instead of them - awaited, they froze every padlock for their whole
             # length at each run start (live test 2026-11-12). The ticks above read what they found.
             if search is None or search.done():
                 if reader.gear_wanted():  # the settings gear's place, for the windows that get out of its way
                     search = loop.run_in_executor(None, reader.find_gear)
-                elif not ctx.run.get("active"):  # the menu's hero panel hides under the game's own screens
-                    search = loop.run_in_executor(None, reader.menu_layers)
+                elif not ctx.run.get("active") and not ctx.board_open:  # the menu's hero panel: its screens, its hero
+                    search = loop.run_in_executor(None, lambda: (reader.menu_layers(), reader.menu_hero()))
                     search.add_done_callback(lambda done: done.cancelled() or done.exception() is not None
-                                             or ctx.run.get("active") or ctx.handle_menu_layers(done.result()))
+                                             or ctx.run.get("active") or ctx.handle_menu_layers(done.result()[0]))
         except ReaderOff as error:
+            ctx.first_look.set()  # no game, still loading, or off: nothing to wait for
             reader.close()
             ctx.handle_snapshot(None)
             ctx.handle_board_ui(None)
@@ -2081,11 +2235,15 @@ async def watch_memory(ctx: BazaarContext) -> None:
                                 ctx.ui.stop()
                             ctx.exit_event.set()
                             return
-                    ctx.event("The Bazaar runs as administrator, so locked cards on offer get no padlocks. Start the "
-                              "Archipelago Launcher as administrator to get them back.", warning=True)
+                    ctx.event("The Bazaar runs as administrator, so the client can't read it: it can't tell which hero "
+                              "a run is with (since patch 1.0.13638 only the game's memory says), so runs can't count, "
+                              "and locked cards on offer get no padlocks. Start the Archipelago Launcher as "
+                              "administrator.", warning=True)
                 elif not isinstance(error, NotReady):
-                    ctx.event(f"The memory reader turned itself off ({error}), probably after a game patch. Locked "
-                              f"cards on offer get no padlocks until it's back (the Item Guide still marks them).")
+                    ctx.event(f"The memory reader turned itself off ({error}), probably after a game patch. Until "
+                              f"it's back the client can't tell which hero a run is with, so runs can't count, and "
+                              f"locked cards on offer get no padlocks (the Item Guide still marks them).",
+                              warning=True)
             if isinstance(error, NotReady):
                 await asyncio.sleep(MEMORY_RETRY[0])
             else:  # wait for this game session to end before trying again
@@ -2094,6 +2252,7 @@ async def watch_memory(ctx: BazaarContext) -> None:
                     await asyncio.sleep(MEMORY_RETRY[1])
         except Exception:
             logger.exception("Memory reader error; trying again")
+            ctx.first_look.set()
             reader.close()
             ctx.handle_snapshot(None)
             await asyncio.sleep(MEMORY_RETRY[1])
@@ -2128,6 +2287,26 @@ async def freeze_startup_objects() -> None:
 
 PROCESS_POWER_THROTTLING = 4  # PROCESS_INFORMATION_CLASS.ProcessPowerThrottling
 THROTTLE_SPEED, THROTTLE_TIMERS = 0x1, 0x4  # PROCESS_POWER_THROTTLING_EXECUTION_SPEED / _IGNORE_TIMER_RESOLUTION
+
+
+def bring_to_front() -> None:
+    """The client's window comes to the front when it opens (owner 2026-11-30: it opened behind the Archipelago
+    launcher - "it doesnt even look like it opens right now"). Only our own window is touched; the log says whether
+    Windows let it (it may refuse a program that isn't in front; UNVERIFIED which happens on the owner's PCs)."""
+    try:
+        from kivy.core.window import Window
+        Window.raise_window()
+        if sys.platform != "win32":
+            return
+        import ctypes
+        hwnd = Window.get_window_info().window
+        user32 = ctypes.windll.user32
+        user32.SetForegroundWindow(ctypes.c_void_p(hwnd))
+        front = user32.GetForegroundWindow() == hwnd
+        logger.info(f"Client window brought to the front: {'yes' if front else 'no (Windows refused)'}",
+                    extra=FILE_ONLY)
+    except Exception as error:  # never stops the client from opening
+        logger.info(f"Client window not brought to the front: {error!r}", extra=FILE_ONLY)
 
 
 def keep_timers_sharp(ctypes) -> bool:

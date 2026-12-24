@@ -73,16 +73,17 @@ def card_requirements(hero: str, lock_count: int, max_day: int, pvp_win_checks: 
     """
     Every check of a hero -> how many of that hero's locked items logic wants received first. The one definition:
     the world's rules, the client's "checks in logic" count and its tracker all use it. logic: day_10 / last_day /
-    diamond / legendary.
+    gold / diamond / legendary.
     """
     def by_day(day: int) -> int:
         return days_card_requirement(day, lock_count, logic["day_10"], logic["last_day"], max_day)
-    tier_cards = {"Diamond": logic["diamond"], "Legendary": logic["legendary"]}
+    # a seed made before Gold had its own number (2026-11-30) has no "gold": it was generated with none
+    tier_cards = {"Gold": logic.get("gold", 0), "Diamond": logic["diamond"], "Legendary": logic["legendary"]}
     needs: Dict[str, int] = {}
     for check in hero_checks(hero, max_day, pvp_win_checks, monster_tiers):
         if check.kind == "pvp":  # winning the day's fight is harder than just reaching the day
             needs[check.name] = by_day(check.day + 1)
-        elif check.kind == "monster":  # Bronze/Silver/Gold only follow the day's requirement
+        elif check.kind == "monster":  # Bronze/Silver only follow the day's requirement
             needs[check.name] = max(by_day(check.day), min(lock_count, tier_cards.get(check.tier, 0)))
         elif check.kind == "win":  # the hardest thing a run does: the last day's amount (user 2026-09-30)
             needs[check.name] = by_day(max(max_day, 10))

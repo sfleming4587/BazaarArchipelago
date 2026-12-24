@@ -1,9 +1,10 @@
 import unittest
+from collections import Counter
 
 from ..data import CARDS, CARDS_BY_NAME
-from ..items import TICKET_ITEMS, hero_item
+from ..items import TICKET_ITEMS, hero_item, item_name_to_id
 from ..locations import day_location, monster_location, pvp_location, win_location
-from BaseClasses import CollectionState
+from BaseClasses import CollectionState, ItemClassification
 
 from .bases import ALL_HEROES, BazaarTestBase
 
@@ -203,14 +204,40 @@ class TestLogicThresholds(BazaarTestBase):
         self.collect_by_name(items[-1:])
         self.assertTrue(self.can_reach_location(day_location(hero, 10)))
         self.collect_by_name(["Legendary Items"])  # Legendary monsters also need the unlock (TestUnlocksInLogic)
+        # ...and late ones power items (8 since Surprise Me, 2026-12-23: day 6 Legendary is late enough to want some)
+        from ..items import POWER_CAPS
+        self.collect_by_name([n for n in POWER_CAPS if n in self.world.item_name_to_id and n != "Legendary Items"])
         self.assertTrue(self.can_reach_location(monster_location(hero, 6, "Legendary")))
+
+
+class TestGoldLogic(BazaarTestBase):
+    """Owner 2026-11-30: Gold monsters get their own card count (what Diamond had), Diamond what Legendary had,
+    Legendary one step more: 10 / 20 / 30 by default."""
+    options = {"logic_day_10_cards": 0, "logic_last_day_cards": 0, "logic_gold_cards": 30, "logic_diamond_cards": 0,
+               "logic_legendary_cards": 0, "locked_cards_percent": 5, "max_monster_tier": "gold"}
+
+    def test_gold_needs_its_cards_silver_does_not(self) -> None:
+        hero = self.world.starting_hero
+        items = self.world.lock_items.get(hero, [])
+        self.assertTrue(items)
+        self.assertTrue(self.can_reach_location(monster_location(hero, 3, "Silver")))
+        self.assertFalse(self.can_reach_location(monster_location(hero, 3, "Gold")))
+        self.collect_by_name(items)
+        self.assertTrue(self.can_reach_location(monster_location(hero, 3, "Gold")))
+
+    def test_defaults_step_by_ten(self) -> None:
+        from ..options import LogicDiamondCards, LogicGoldCards, LogicLegendaryCards, option_presets
+        self.assertEqual((LogicGoldCards.default, LogicDiamondCards.default, LogicLegendaryCards.default), (10, 20, 30))
+        steps = lambda p: tuple(option_presets[p][f"logic_{t}_cards"] for t in ("gold", "diamond", "legendary"))
+        self.assertEqual(steps("Casual"), (5, 10, 15))
+        self.assertEqual(steps("Hardcore"), (20, 30, 40))
 
 
 class TestUnlocksInLogic(BazaarTestBase):
     """User 2026-10-06: Legendary Items gates Legendary monsters, Event Rarity Progression gates PvP wins from day 8
     (1st copy) and day 14 (2nd), so other games show them as important instead of "not important"."""
     options = {"max_monster_tier": "legendary", "max_day": 16, "legendary_items": 2, "event_rarity_progression": 3,
-               "logic_day_10_cards": 0, "logic_last_day_cards": 0, "logic_diamond_cards": 0,
+               "logic_day_10_cards": 0, "logic_last_day_cards": 0, "logic_gold_cards": 0, "logic_diamond_cards": 0,
                "logic_legendary_cards": 0}
 
     def test_every_copy_is_progression(self) -> None:
@@ -268,10 +295,9 @@ class TestUnlocksStayUsefulWhenNothingNeedsThem(BazaarTestBase):
 class TestDefaultHasNoDuplicates(BazaarTestBase):
     """Owner 2026-11-10: "no duplicates of anything should exist by default"."""
     def test_every_unlock_once(self) -> None:
-        from ..items import EXPEDITION_TICKETS, FILLER_ITEMS, LOCK_BYPASS, SELL_TRAP
+        from ..items import EXPEDITION_TICKETS, LOCK_BYPASS, SELL_TRAP
         names = self.pool_names()
-        counted = {SELL_TRAP, LOCK_BYPASS, "Trap Shield", "Event Rarity Progression", EXPEDITION_TICKETS,
-                   *FILLER_ITEMS}
+        counted = {SELL_TRAP, LOCK_BYPASS, "Trap Shield", "Event Rarity Progression", EXPEDITION_TICKETS}
         self.assertEqual([n for n in set(names) if n not in counted and names.count(n) > 1], [])
         self.assertEqual(names.count(EXPEDITION_TICKETS), 3)  # progressive: one per ticket, not a duplicate
 
@@ -280,11 +306,31 @@ class TestHalfPercent(BazaarTestBase):
     options = {"locked_cards_percent": 50, "legendary_items": 2, "expedition_ticket_unlocks": "separate",
                "duplicate_cards": ["Cutlass"]}
 
-    def test_rest_is_filler_not_copies(self) -> None:
-        from ..items import FILLER_ITEMS
+    def test_rest_is_spare_copies_of_random_locked_cards(self) -> None:
+        """Owner 2026-11-26: "I do not want filler, I want duplicates of random locked cards to be the filler"."""
         names = self.pool_names()
-        self.assertTrue([n for n in names if n in FILLER_ITEMS])
+        locked = {n for names_ in self.world.lock_items.values() for n in names_ if n in CARDS_BY_NAME}
+        spares = [i.name for i in self.pool_items() if i.classification == ItemClassification.filler]
+        self.assertTrue(spares)
+        self.assertTrue(set(spares) <= locked, set(spares) - locked)  # only locked cards, never anything else
+        self.assertTrue(all(i.name in item_name_to_id for i in self.pool_items()))
+        counts = Counter(spares)  # spread: every locked card gets a 2nd copy before any gets a 3rd...
+        spread = locked - set(self.world.options.duplicate_cards.value)  # ...except those whose count you set
+        self.assertNotIn("Cutlass", counts)  # set to exactly 2 copies: never a spare
+        self.assertLessEqual(max(counts.values()) - min(counts.get(n, 0) for n in spread), 1)
         self.assertEqual(sum(n.startswith("Hero: ") for n in names), 2)
+        # v0.9.5's filler items exist only so old seeds still name them (owner 2026-12-23): never generated
+        from ..items import OLD_FILLER
+        self.assertFalse([n for n in names if n in OLD_FILLER])
+
+    def test_archipelago_s_own_filler_is_a_spare_copy(self) -> None:
+        """Review 2026-12-23: item links / start inventory ask the world for filler - a locked card's spare copy,
+        classed filler, never an extra copy logic could count."""
+        from BaseClasses import ItemClassification
+        locked = {n for names_ in self.world.lock_items.values() for n in names_ if n in CARDS_BY_NAME}
+        item = self.world.create_filler()
+        self.assertEqual(item.classification, ItemClassification.filler)
+        self.assertIn(item.name, locked)
 
     def test_copy_counts_you_set_never_grow(self) -> None:
         """User, 2026-09-30: asking for 2 Legendary Items and then finding a 3rd would feel wrong."""
@@ -410,7 +456,8 @@ class TestNoLegendaryItemsUnlock(BazaarTestBase):
 class TestUniversalTrackerRebuild(BazaarTestBase):
     """Universal Tracker rebuilds the world from slot_data with default options; it must match the real seed."""
     options = {"include_mak": True, "include_karnok": True, "max_day": 12, "max_monster_tier": "diamond",
-               "logic_day_10_cards": 22, "logic_diamond_cards": 7, "logic_legendary_cards": 12,
+               "logic_day_10_cards": 22, "logic_gold_cards": 4, "logic_diamond_cards": 7,
+               "logic_legendary_cards": 12,
                "legacy_card_packs": True, "starting_hero": "karnok"}
 
     def rebuild(self):
@@ -568,12 +615,11 @@ class TestDuplicateAllHasNoFiller(BazaarTestBase):
     options = {"duplicate_all_cards": True, "locked_cards_percent": 60}
 
     def test_pairs_not_filler(self) -> None:
-        from ..items import FILLER_ITEMS
         names = self.pool_names()
-        # an odd number of spare checks leaves one filler: since 2026-11-10 nothing tops it up with a 3rd copy
-        self.assertLessEqual(len([n for n in names if n in FILLER_ITEMS]), 1)
+        # an odd number of spare checks leaves one check over: a 3rd copy of one card (owner 2026-11-26: no filler)
         cards = {n for n in names if n in CARDS_BY_NAME}
-        self.assertTrue(cards and all(names.count(n) == 2 for n in cards))
+        self.assertTrue(cards and all(names.count(n) in (2, 3) for n in cards))
+        self.assertLessEqual(sum(names.count(n) == 3 for n in cards), 1)
 
 
 class TestEncounterLocks(BazaarTestBase):
@@ -587,7 +633,7 @@ class TestEncounterLocks(BazaarTestBase):
         from ..items import LEVEL_UP_ITEMS
         heroes = set(self.world.heroes) | {"Common"}
         meetable = [encounter_item(e) for e in ENCOUNTERS
-                    if heroes & {h for g in e.guids for h in EVENTS[g]["heroes"]}]
+                    if heroes & {h for g in e.guids if g in EVENTS for h in EVENTS[g]["heroes"]}]
         on_map = [n for n in self.world.encounter_locks if n not in LEVEL_UP_ITEMS]  # level-ups are always locked
         self.assertEqual(len(on_map), (len(meetable) - 5) * 25 // 100)
         self.assertTrue(set(on_map) <= set(meetable))
@@ -636,12 +682,26 @@ class TestEncounterLocksMeetOnlySeedHeroes(BazaarTestBase):
             self.assertTrue(heroes & {"Vanessa", "Common"}, name)
 
 
+class TestEncountersAPatchRemoved(BazaarTestBase):
+    """Patch 1.0.13638 (2026-12-23) took 13 lockable events out of the game (Grand Opening, Statia, ...). Their lock
+    items keep their ids (older seeds hold them) but a new seed never locks what can't be met - and generating crashed
+    on them first."""
+    options = {"locked_encounters_percent": 100}
+
+    def test_never_locked(self) -> None:
+        from ..data import EVENTS
+        from ..items import ENCOUNTERS_BY_ITEM
+        gone = {n for n, e in ENCOUNTERS_BY_ITEM.items() if not any(g in EVENTS for g in e.guids)}
+        self.assertTrue(gone)  # this patch has some: the test checks something
+        self.assertFalse(gone & set(self.world.encounter_locks))
+
+
 class TestEncounterData(unittest.TestCase):
     def test_lockable_encounters_exclude_level_ups_expeditions_and_never(self) -> None:
         """Level-up rewards never appear on the map; expeditions are locked through their tickets (owner, 2026-10-02)."""
         from ..data import ENCOUNTERS, EVENTS
         for encounter in ENCOUNTERS:
-            for guid in encounter.guids:
+            for guid in [g for g in encounter.guids if g in EVENTS]:  # (a patch may have taken it out: kept, never met)
                 event = EVENTS[guid]
                 self.assertFalse(event["level_up"] or event["expedition"] or event["spawns"] == "Never", event["name"])
 

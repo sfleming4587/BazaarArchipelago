@@ -148,13 +148,13 @@ class LockedCardsPercent(Range):
     Spare checks are the ones left after hero unlocks, packs, group unlocks, Sell Traps, Trap Shields and
     Lock Bypasses.
 
-    Below 100, the rest hold filler: a seed never duplicates anything unless you turn on Plentiful Items or the
-    Duplicate Cards options. Does nothing if Duplicate All Cards is enabled.
+    Below 100, the rest hold a spare copy of one of your locked cards (each gets a second copy before any gets a
+    third). There are no filler items: a check never holds nothing. Does nothing if Duplicate All Cards is enabled.
     """
     display_name = "Locked Cards Percent"
     range_start = 0
     range_end = 100
-    default = 80
+    default = 100
 
 
 class StarterCards(Range):
@@ -376,14 +376,24 @@ class LogicLastDayCards(Range):
     default = 28
 
 
+class LogicGoldCards(Range):
+    """
+    How many of a hero's locked cards logic expects you to have before beating a Gold monster.
+    """
+    display_name = "Logic: Cards Before Gold Monsters"
+    range_start = 0
+    range_end = 50  # lowered for a seed with too few checks that need no cards (see BazaarWorld.fit_logic)
+    default = 10  # owner 2026-11-30: Gold takes what Diamond had, Diamond what Legendary had, Legendary a step more
+
+
 class LogicDiamondCards(Range):
     """
     How many of a hero's locked cards logic expects you to have before beating a Diamond monster.
     """
     display_name = "Logic: Cards Before Diamond Monsters"
     range_start = 0
-    range_end = 30  # lowered for a seed with too few checks that need no cards (see BazaarWorld.fit_logic)
-    default = 10
+    range_end = 50  # lowered for a seed with too few checks that need no cards (see BazaarWorld.fit_logic)
+    default = 20
 
 
 class LogicLegendaryCards(Range):
@@ -392,8 +402,8 @@ class LogicLegendaryCards(Range):
     """
     display_name = "Logic: Cards Before Legendary Monsters"
     range_start = 0
-    range_end = 30  # lowered for a seed with too few checks that need no cards (see BazaarWorld.fit_logic)
-    default = 20
+    range_end = 50  # lowered for a seed with too few checks that need no cards (see BazaarWorld.fit_logic)
+    default = 30
 
 
 class LockCommonCards(DefaultOnToggle):
@@ -545,6 +555,7 @@ class _BazaarOptions(PerGameCommonOptions):
     trap_shields: TrapShields
     logic_day_10_cards: LogicDay10Cards
     logic_last_day_cards: LogicLastDayCards
+    logic_gold_cards: LogicGoldCards
     logic_diamond_cards: LogicDiamondCards
     logic_legendary_cards: LogicLegendaryCards
     plentiful_items: PlentifulItems
@@ -572,10 +583,11 @@ BazaarOptions = make_dataclass("BazaarOptions", [(name, option) for name, option
 option_presets = {
     "Casual": {
         "heroes_required": 1, "early_hero_unlock": True, "max_day": 12, "max_monster_tier": "gold", "monster_rarities": "bottom_three",
-        "locked_cards_percent": 60, "starter_cards": 30, "legendary_items": 3,
+        "locked_cards_percent": 100, "starter_cards": 30, "legendary_items": 3,
         "locked_encounters_percent": 10, "starter_merchants": 10,
         "sell_traps": 0, "lock_bypasses": 10, "trap_shields": 0, "created_items": "allowed",
-        "logic_day_10_cards": 8, "logic_last_day_cards": 12, "logic_diamond_cards": 5, "logic_legendary_cards": 10,
+        "logic_day_10_cards": 8, "logic_last_day_cards": 12, "logic_gold_cards": 5, "logic_diamond_cards": 10,
+        "logic_legendary_cards": 15,
         "custom_card_packs": False, "plentiful_items": True, "death_link": False,
     },
     "Standard": {},
@@ -586,7 +598,8 @@ option_presets = {
         "locked_encounters_percent": 50, "starter_merchants": 2, "event_rarity_progression": 2,
         "sell_traps": 10, "sell_trap_days": 1, "lock_bypasses": 0, "trap_shields": 0,
         "created_items": "locked",
-        "logic_day_10_cards": 25, "logic_last_day_cards": 50, "logic_diamond_cards": 20, "logic_legendary_cards": 30,
+        "logic_day_10_cards": 25, "logic_last_day_cards": 50, "logic_gold_cards": 20, "logic_diamond_cards": 30,
+        "logic_legendary_cards": 40,
         "death_link": True, "death_link_on_concede": True, "death_links_before_concede": 1,
     },
 }
@@ -605,7 +618,8 @@ option_groups = [
     OptionGroup("Custom Card Packs", [CustomCardPacks, *(o for o, p in zip(PACK_SWITCHES.values(), PACKS)
                                                          if p.custom)]),
     OptionGroup("Traps and Buffs", [SellTraps, SellTrapDays, LockBypasses, TrapShields]),
-    OptionGroup("Logic", [LogicDay10Cards, LogicLastDayCards, LogicDiamondCards, LogicLegendaryCards]),
+    OptionGroup("Logic", [LogicDay10Cards, LogicLastDayCards, LogicGoldCards, LogicDiamondCards,
+                          LogicLegendaryCards]),
     OptionGroup("DeathLink", [BazaarDeathLink, DeathLinkOnConcede, DeathLinkAmnesty,
                                    DeathLinksBeforeConcede, DeathLinksSameRun]),
 ]

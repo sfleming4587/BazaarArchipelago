@@ -21,8 +21,8 @@ reached their goal. You can play solo too.
   cards merchants sell turn up one by one as items. Until a card is unlocked, you leave it on the shelf.
 - **Some merchants and events are locked too** (a quarter by default). Visiting a locked merchant is fine, but what
   you take there counts as locked; stepping into any other locked event costs you that run's checks. Diamond and
-  Legendary ones wait for **Event Rarity Progression**. Even the first level-up's **Shiny!** pick waits for its own
-  item, **Level Up: Shiny!**.
+  Legendary ones wait for **Event Rarity Progression**. Even Pip's level-up picks wait for their own items: **Shiny!**
+  for **Level Up: Shiny!**, and **Surprise Me** for **Level Up: Surprise Me**.
 - **Your progress sends items to others.** Each hero has checks for:
   - reaching each day;
   - winning that day's PvP fight;
@@ -78,7 +78,9 @@ only shows while The Bazaar is the active window, and it fades while you read a 
   icon on each square and each hero's checks done and cards unlocked under its card. Hover a square to see its
   checks, or click to keep the list open.
 
-The Tracker and the Item Guide are normal windows: drag them anywhere, even onto a second monitor.
+Drag the Tracker by its top bar and the Item Guide by its top row - anywhere, even onto a second monitor. Both
+resize from their bottom-right corner (the Tracker keeps its shape, like PopTracker), look the same size on every
+monitor whatever its display scaling, and each has its own X to close it.
 
 ## Getting set up (Windows)
 

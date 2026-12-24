@@ -6,6 +6,8 @@ writes for itself. Keep it free of Archipelago imports so it can be tested on it
 
 Game state as seen in the log (client version 1.0.x, Sept 2026):
     [RunConfigurationCache] RunConfigurationCache: Changing EHero to Vanessa
+        ^ ⚠️ GONE since patch 1.0.13638 (2026-12-23): no hero line at all, picked or remembered. A run's hero now comes
+          from memory (memreader.Reader.run_hero, client.with_run_facts); RunStarted says "Unknown" from the log alone
     [StartRunAppState] Run initialization finalized.
     [AppState] State changed from [ChoiceState] to [PVPCombatState]      <- the day's PvP fight
     [AppState] State changed from [ReplayState] to [ChoiceState]         <- survived it: next day
@@ -29,6 +31,7 @@ DEFAULT_LOG_PATH = os.path.join(os.path.expandvars("%USERPROFILE%"), "AppData", 
                                 "The Bazaar", "Player.log")
 
 HERO_RE = re.compile(r"Changing EHero to (\w+)")
+UNKNOWN_HERO = "Unknown"  # a run whose hero nothing has named (the log never does since patch 1.0.13638)
 STAMP_RE = re.compile(rb"^\[(\d\d:\d\d:\d\d\.\d+)\]", re.MULTILINE)
 PREV_LOG = "Player-prev.log"  # where Unity moves the previous session's log when the game starts
 RUN_READY_RE = re.compile(r"\[StartRunAppState\] Run initialization finalized")
@@ -55,6 +58,8 @@ CHOICE_STATES = ("EncounterState", "LevelUpState", "LootState", "PedestalState")
 class RunStarted:
     hero: str
     index: int = 0  # which run of this log (game session) it is: 0 for the first. The log has no run ids.
+    mode: str = ""  # the game's play mode (Unranked/Ranked/Tournament): the log doesn't say, the client adds it from
+    # memory ("" when unknown)
 
 
 @dataclass(frozen=True)
@@ -171,7 +176,7 @@ class LogParser:
         if RUN_READY_RE.search(line):
             self.in_run, self.day, self.in_pvp, self.conceded = True, 1, False, False
             self.runs_started += 1
-            yield RunStarted(self.hero or "Unknown", self.runs_started - 1)
+            yield RunStarted(self.hero or UNKNOWN_HERO, self.runs_started - 1)
             yield DayReached(1)
             return
         if match := STATE_RE.search(line):

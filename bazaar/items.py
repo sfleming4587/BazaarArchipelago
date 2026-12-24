@@ -12,7 +12,8 @@ BASE_ID = 0xBA20000
 # version (owner, 2026-11-11: older seeds needn't keep working), so no setting needs an old-seed default.
 SLOT_DATA_VERSION = 2
 
-FILLER_ITEMS = ["Spare Change", "Pile of Trinkets", "Merchant's Gossip"]
+# No filler items (owner 2026-11-26: "I do not want filler, I want duplicates of random locked cards to be the
+# filler"): a check left over holds a spare copy of a random locked card (BazaarWorld.spare_copies)
 SELL_TRAP = "Sell Trap"  # sell a random item you hold within a few days, or checks get blocked
 LOCK_BYPASS = "Lock Bypass"  # the next locked card you get is allowed for the rest of that run
 TRAP_SHIELD = "Trap Shield"  # blocks the next trap that would hit you, or clears one already running (owner 2026-11-10)
@@ -79,15 +80,42 @@ class LevelUp:
         return f"Level Up: {self.name}"
 
 
-LEVEL_UPS = (LevelUp("Shiny!", 0, ("e286d583-65b1-4fc3-b76e-c182c5c34604",), "Bronze"),)  # pick 1 of 3 small enchanted
+# Shiny!: pick 1 of 3 small enchanted. ⚠️ Patch 1.0.13638 (2026-12-23) re-made it under a new id (was e286d583-...,
+# now internally "Pip - Enchanted Item Reward"; still Bronze Small enchantable, named in the level_ups table). A patch
+# can do that again: test_game_ids fails when an id here is no longer in the game data.
+# Surprise Me (owner, 2026-12-23: "aupsirse me should get its own lockable item IN THE NEW SEEDS. It should behave
+# exactly like 'Shiny!' does"): Pip's random-reward level-up, 1 version before patch 1.0.13638 and 24 since - every
+# one a Bronze step named in the game's level_ups table, all with the same picture (Reward_TakeItem_D). One item locks
+# them all: you pick "Surprise Me" before you see which reward it is.
+SURPRISE_ME = ("e8985db3-ec79-4774-9360-4cade0c1a558", "4d734efc-df77-482f-9796-5ab8bee25ef2",
+               "c5fa0273-22c1-472b-bac5-5fea9e9c44ca", "a50beb3a-4971-4243-b9fb-b57e3edb100b",
+               "1bb71a9d-43c6-4e16-b887-4c158a26e3a8", "a69e89b2-b910-4954-96b3-bb9d8e8f192e",
+               "9d7c0b86-4cc6-4c27-96c5-7f9eb18bf9ca", "69614968-3243-4ad3-b806-378c717fe5a1",
+               "526606f1-2d49-4056-acee-26f54ff0ad35", "d7849c4d-6863-4ea4-b2a7-2af932ef4838",
+               "ef632e1d-708c-424d-a11d-15b41a7fc1f6", "df3256bb-bd9a-44b1-9406-b5edc91ebc35",
+               "c32e410a-8f89-4969-b64c-3a98a550f008", "7b4fd55f-d424-4b71-bf8b-3e7c7c11a3f8",
+               "86d387ae-11b7-412c-b659-d5d574704eed", "a94e47ba-9e19-4854-ae87-170197e9668c",
+               "31b6655a-383b-4a6b-b766-d62f1f644437", "b2c82841-1f49-4661-9c01-74d6c966eb30",
+               "9a722131-87be-4502-a154-8379c075d150", "315639f2-55c4-49bf-8f50-c3ced4bdeb95",
+               "a02db242-062d-490f-90e6-42ac842b1d8a", "0f58f985-3f29-4de3-82cf-6c383885b81d",
+               "dbfc1bff-7bc3-42cf-bab5-6108d509c41f", "552d58a9-3b47-4c55-955c-c92ff0a40e19")
+LEVEL_UPS = (LevelUp("Shiny!", 0, ("8f0ee98c-3d74-4879-ae38-ae6498cd6f0d",), "Bronze"),
+             LevelUp("Surprise Me", 1, SURPRISE_ME, "Bronze"))
 LEVEL_UP_ITEMS = [level_up.item for level_up in LEVEL_UPS]
 LEVEL_UP_TIERS: Dict[str, str] = {guid: level_up.tier for level_up in LEVEL_UPS for guid in level_up.guids}
+LEVEL_UP_NAMES: Dict[str, str] = {guid: level_up.name for level_up in LEVEL_UPS for guid in level_up.guids}
+
+
+# v0.9.5's filler: never generated since 0.9.6 (owner 2026-11-26: no filler ever - a spare copy of a random locked
+# card instead, BazaarWorld.spare_copies), but named with their old ids so seeds made with v0.9.5 still show them
+# (owner 2026-12-23: "no filler should be (And still work with past seeds"). Filler class, pictures in card-art.zip.
+OLD_FILLER = ("Spare Change", "Pile of Trinkets", "Merchant's Gossip")
 
 
 # Id layout (never reorder, only append):
 #   BASE + 1..      hero unlocks, in data.HEROES order
 #   BASE + 100..    legacy card packs, 150.. custom card packs (ap_id from the data files)
-#   BASE + 200..    filler; BASE + 250.. traps and buffs (COUNTED)
+#   BASE + 200..    old filler (OLD_FILLER, 200-202: never generated, never reused); BASE + 250.. traps and buffs
 #   BASE + 300..    group unlocks (Legendary Items, Expedition Tickets)
 #   BASE + 310      Event Rarity Progression
 #   BASE + 320..    level-up event unlocks (LEVEL_UPS)
@@ -99,7 +127,7 @@ for i, hero in enumerate(HEROES):
 PACKS_BY_ITEM: Dict[str, Pack] = {pack_item(p.name): p for p in PACKS}
 for name, pack in PACKS_BY_ITEM.items():
     item_name_to_id[name] = BASE_ID + pack.ap_id
-for i, name in enumerate(FILLER_ITEMS):
+for i, name in enumerate(OLD_FILLER):
     item_name_to_id[name] = BASE_ID + 200 + i
 for counted in COUNTED:
     item_name_to_id[counted.name] = BASE_ID + counted.offset
@@ -153,7 +181,7 @@ COUNTED_BY_NAME: Dict[str, Counted] = {c.name: c for c in COUNTED}
 def base_classification(name: str) -> ItemClassification:
     """An item's classification before the seed's logic: the world makes any unlock a check needs progression
     (BazaarWorld.gating)."""
-    if name in FILLER_ITEMS:
+    if name in OLD_FILLER:
         return ItemClassification.filler
     if name in COUNTED_BY_NAME:
         return COUNTED_BY_NAME[name].classification

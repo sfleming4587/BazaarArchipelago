@@ -3,7 +3,9 @@
 > ⚠️ **In the client since 2026-10-01 (owner: "yes this is the go ahead, but do not release anything yet til we test
 > it al"), released in v0.8.0 on 2026-10-01 (owner: "I believe we are ready for a release").** `bazaar/memreader.py`
 > reads the screen, the encounter, the offered cards, the stash, your board's cards (2026-10-07, owner: "we should
-> be able to read the board"; see `docs/CREATED-ITEMS.md`), the board's UI flags, your Random setting and the
+> be able to read the board"; see `docs/CREATED-ITEMS.md`; a Sell Trap picks only what this read shows, owner
+> 2026-11-30: "it has to be proven the item is still on the board" - `client.read_board`. ⚠️ With the reader off
+> after a breaking patch, a received trap waits until it reads again), the board's UI flags, your Random setting and the
 > game's input layers; nothing else from this page is used yet. Reading memory needed one-time reverse engineering (EULA
 > section 3); the owner accepted that on 2026-09-30, on the condition that the reader only reads and switches itself
 > off after a breaking patch instead of being re-engineered automatically. **Always on, no switch to turn it off**
@@ -100,7 +102,7 @@ screenshot idea was for: it could mark locked cards on the overlay without match
 
 | Question | Player.log | Memory |
 |---|---|---|
-| Hero | ✅ `Changing EHero to X` | ✅ `Player.Hero` |
+| Hero | ❌ since patch 1.0.13638 (was `Changing EHero to X`) | ✅ `Run.Player.Hero` - **the client's only source since 2026-12-23** (`Reader.run_hero`) |
 | Day | ✅ (from day transitions) | ✅ `Run.Day` |
 | Hour of the day (0-6) | ❌ | ✅ `Run.Hour`, `HoursInADay = 6` |
 | PvP win/loss | ❌ guessed / asked | ✅ `Victories` / `Losses`, when the replay ends |
@@ -127,7 +129,8 @@ The path is static `TheBazaar.Data` (in `TheBazaarRuntime.dll`). Only the fields
 |---|---|---|
 | `Day`, `Hour` | 1-11, 0-6 | Hour 0 is right after the PvP fight; Hour 6 is the PvP fight |
 | `Victories`, `Losses` | 0-5, 0-6 | PvP only. Monster fights don't count |
-| `PlayMode` | `Unranked` | |
+| `PlayMode` | `Unranked` | EPlayMode; patch 1.0.13638 added Ranked/Tournament play (not read yet) |
+| `Player.Hero` | `Mak`, `Hero8` (The Dragons) | **The run's hero (`Reader.run_hero`)**. The log stopped naming it in patch 1.0.13638 (2026-12-23: no line for a hero picked by hand or remembered). Read live at a run's start and when the client catches up on the run going on; ⚠️ a finished run stays here, so it is never asked for a run that is over (`client.with_run_facts`). EHero has exactly 9 values (Common, Pygmalien, Vanessa, Stelle, Jules, Dooley, Mak, Karnok, Hero8) - names by position, verified Mak = 6 |
 | `GameModeId` | a GUID | not decoded |
 | `HasVisitedFates` | true/false | not decoded |
 | `Player` | see below | |
@@ -249,6 +252,13 @@ cards ... even if it is when you right click a monster", "Just dont involve play
   entity owned by a hero. The board's `opponentItemSockets` are read only off PvP: on offer screens, and for the
   monster's items in a `Combat` fight (2026-11-09; `test_memreader.TestFightBoardNeverInPvP`). `Run.Opponent` is read only when the current encounter is one of our known monsters and
   the screen isn't PvP.
+- **A level-up's Shiny! orb outside every socket list is searched for** (2026-11-25, TEMP until found and read
+  directly: `Reader._search_missing`, `_place_found`, `test_option_search`): on a `LevelUp` screen only, an
+  EncounterStep option missing a second is looked for once from `TransitionIn` (breadth first, 4 deep, 0.3 s / 8000 objects max),
+  logged with its path, and - if it's a board card (`CardController`) - placed like an event option and looked up
+  at that path straight away on later level-ups. Owner 2026-11-25 ("Yes, level-ups only"): there it may look inside
+  "opponent…" fields (the game's word for the offer side); every other blocked word stays unread. ⚠️ Why: on the
+  owner's other PC the orb sat in an offer socket (2026-11-20) and later in none of the lists read (2026-11-25).
 - **Read-only:** the process is opened with `PROCESS_VM_READ` only. No writes, no injection, no network, no game
   files.
 - **Nothing outside the game** (owner, 2026-10-01): the game is found by its window (class `UnityWndClass`, title
@@ -450,12 +460,20 @@ thread reads it); memory blocks are per thread.
   every parent switched on (Unity's activeInHierarchy) - for cards, event and level-up options, a monster's items,
   and every tooltip piece. Plus: an event card's art (`unity.art_scale`: its `EncounterController.cardVisuals`, since 2026-11-16 - was
   its child found by the name "Transform"; ⚠️ that the field is that same object is unverified live) at least
-  `memreader.ART_SHOWN` of full size, and a card's rect at least `CARD_MIN_HEIGHT` tall. A new tooltip counts from
+  `memreader.ART_SHOWN` (0.5) of the biggest that option's art has been seen (`memreader.art_drawn`; was an absolute
+  0.9 until 2026-11-20 - a guess at why the Shiny! orb got no padlock; the log then showed the orb is not in the
+  event list at all, so this only guards an orb whose art is smaller than an event card's - unverified), and a card's rect at least `CARD_MIN_HEIGHT` tall. A new tooltip counts from
   its second read (its first frame still has its old place). Recorded live on the level-up screen: under the stash
   the orb option switches itself off (its socket stays on - the old check) and the card option's art shrinks to 0;
   both come back popped in ~0.1 s after the stash shuts. Hovering a bare Tempo slot (a `SocketEffect`) switches the
   big tooltip's pieces off but leaves their old rects. ⚠️ Not yet watched: a level-up/event screen's first pop-in,
   fights' attack animations - the trace below shows them.
+- **In the offer sockets, only items and skills are placed as cards; anything else is placed like an event option**
+  (`memreader.CARD_CONTROLLERS`, `Reader._card_shaped`: the controller's class or a parent is `ItemController` /
+  `SkillController`). Why: 2026-11-20 the Shiny! level-up orb (an `EncounterStep`, `ste_` id) was found in an
+  offer socket on the owner's other PC, read as a card (Rig + BoxCollider) and never placed - "card not placed"
+  the whole screen. ⚠️ Inferred from the log (the orb was in some socket but never in the event list); the orb's
+  class and the check that failed are logged by the temporary `Option trace ... (offer socket, <class>)` line.
 - **A torn read never hides padlocks on its own** (2026-11-12, after the owner's 2-person test on another PC:
   padlocks "go away for a bit", "didn't load instantly"). One card or tooltip that fails to read is skipped, not the
   whole read; a board read that fails outright keeps the last good one `memreader.UI_HOLD_SECONDS` (0.1 s); a shop

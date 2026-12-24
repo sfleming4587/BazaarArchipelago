@@ -529,11 +529,8 @@ class TestShopGuideLists(unittest.TestCase):
         # Hero on Vanessa: only Vanessa's and Common cards of it
         self.assertEqual({c.guid for c in guide_cards(SHOP_CARDS, "Vanessa", key, "", ANY, ANY)},
                          {g for g in expected if CARDS_BY_GUID[g].hero in ("Vanessa", "Common")})
-        # the debug merchants (the game never deals them: spawn mode Never) are in no lock, so never listed
-        from ..data import ENCOUNTERS, EVENTS, MERCHANT_DATA
-        never = {g for g in MERCHANT_DATA if EVENTS[g]["spawns"] == "Never"}
-        self.assertTrue(never)
-        self.assertFalse(never & {g for e in ENCOUNTERS if e.ap_id in MERCHANTS for g in e.guids})
+        # (debug merchants, spawn mode Never, are in no lock: test_generation.TestEncounterData checks every event;
+        # patch 1.0.13638 took the debug merchants out of the game, so there are none left to list here)
 
 
 class TestShopGuideHeroFilter(unittest.TestCase):

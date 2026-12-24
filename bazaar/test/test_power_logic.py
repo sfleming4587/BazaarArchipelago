@@ -73,17 +73,18 @@ class TestRules(BazaarTestBase):
         self.assertFalse(self.reach(self.everything_but(packs[0], packs[1]), win_location("Stelle")))
 
     def test_late_diamond_needs_power(self) -> None:
-        """13-day seed, 7 power items (Shiny! joined, owner 2026-11-11): they count down from day 13, so day D's
-        Diamond wants D - 6 and the last day's wants all 7; Legendary one more (capped) and Legendary Items."""
-        self.assertEqual(self.world.power, 7)
+        """13-day seed, 8 power items (Shiny! joined, owner 2026-11-11; Surprise Me 2026-12-23): they count down from
+        day 13, so day D's Diamond wants D - 5 and the last day's wants all 8; Legendary one more (capped) and
+        Legendary Items."""
+        self.assertEqual(self.world.power, 8)
         def diamond(day: int) -> str:
             return monster_location("Stelle", day, "Diamond")
         all_in = self.everything_but()
         self.assertTrue(self.reach(all_in, diamond(13)))
         self.assertTrue(self.reach(all_in, monster_location("Stelle", 13, "Legendary")))
-        no_tickets = self.everything_but(EXPEDITION_TICKETS)  # 1 Legendary + 2 Event Rarity + Shiny! = 4 left
-        self.assertTrue(self.reach(no_tickets, diamond(10)))  # wants 4
-        self.assertFalse(self.reach(no_tickets, diamond(11)))  # wants 5
+        no_tickets = self.everything_but(EXPEDITION_TICKETS)  # 1 Legendary + 2 Event Rarity + Shiny! + Surprise Me = 5
+        self.assertTrue(self.reach(no_tickets, diamond(10)))  # wants 5
+        self.assertFalse(self.reach(no_tickets, diamond(11)))  # wants 6
         self.assertFalse(self.reach(no_tickets, diamond(13)))
         two_left = self.everything_but(EXPEDITION_TICKETS, LEGENDARY_ITEMS)  # 3 left
         self.assertTrue(self.reach(two_left, diamond(9)))  # wants 3

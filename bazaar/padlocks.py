@@ -22,9 +22,15 @@ class Padlock(NamedTuple):
     # on the card a Sell Trap wants sold (owner 2026-11-16: "The sell trap icon instead of padlock shoud be the skull
     # with flames")
     kind: str = "lock"
+    # kind "bypass": a "Use Bypass" button right under a locked event's padlock on the choice screen, before you pick
+    # it (owner 2026-11-30: "Allow bypasses to be used on events, before you even click on the event"; "The button
+    # should appear right under the padlock ... the buttons width should be around the same as the padlock"); the
+    # event's template guid, what the bypass is used on
+    bypass: Optional[str] = None
 
 
 MARKER_INSET = 0.6  # an AP marker's centre, from its card's top-right corner, in marker sizes
+BYPASS_GAP = 0.06  # between a padlock and its Use Bypass button, in padlock sizes
 
 
 def to_screen(rect: Rect, window: tuple) -> Rect:
@@ -81,6 +87,8 @@ def spot(padlock: Padlock, ui, window: tuple, size: float) -> Optional[Rect]:
         if right - left < 1 and width:  # (memreader.BoardUI.sizes): its box around that live centre
             right, top = centre[0] + width * window[2] / 2, centre[1] - height * window[3] / 2
         centre = right - size * MARKER_INSET, top + size * MARKER_INSET
+    elif padlock.kind == "bypass":  # its square starts just under the padlock's (the button is as wide, less tall)
+        centre = centre[0], centre[1] + size * (1 + BYPASS_GAP)
     x, y, w, h = window
     if not (x + size / 2 <= centre[0] <= x + w - size / 2 and y + size / 2 <= centre[1] <= y + h - size / 2):
         return None  # off the game window (sliding in or out): no art there, and never clamped to the edge

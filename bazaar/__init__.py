@@ -9,7 +9,7 @@ from worlds.LauncherComponents import Component, Type, components, launch
 
 from .data import (CARDS, CARDS_BY_NAME, ENCOUNTERS, EVENTS, HEROES, LEGENDARY_GUIDS, PACKS, TIERS, Encounter,
                    hero_key, tiers_on_day)
-from .items import (COUNTED, ENCOUNTERS_BY_ITEM, EVENT_RARITY, EXPEDITION_TICKETS, FILLER_ITEMS, GAME,
+from .items import (COUNTED, ENCOUNTERS_BY_ITEM, EVENT_RARITY, EXPEDITION_TICKETS, GAME,
                     ITEM_CLASSIFICATION, LEGENDARY_ITEMS, LEVEL_UP_ITEMS, PLENTIFUL, POWER_CAPS, SLOT_DATA_VERSION, TICKET_ITEMS,
                     BazaarItem, encounter_item, hero_item, item_id_to_name, item_name_groups, item_name_to_id,
                     lock_items_by_hero, pack_item, power_total, unlock_steps)
@@ -127,6 +127,7 @@ class BazaarWorld(World):
         self.gating = self.gated_unlocks(self.group_items, most_rarity, self.power)
         self.logic = {"day_10": self.options.logic_day_10_cards.value,
                       "last_day": self.options.logic_last_day_cards.value,
+                      "gold": self.options.logic_gold_cards.value,
                       "diamond": self.options.logic_diamond_cards.value,
                       "legendary": self.options.logic_legendary_cards.value}  # fitted in create_items
 
@@ -204,7 +205,38 @@ class BazaarWorld(World):
         return BazaarItem(name, classification, item_name_to_id[name], self.player)
 
     def get_filler_item_name(self) -> str:
-        return self.random.choice(FILLER_ITEMS)
+        """No filler (owner 2026-11-26): a spare copy of a random locked card - also when Archipelago asks for one
+        itself (item links, start inventory). The same order as spare_copies."""
+        return self.spare_copies(1)[0]
+
+    def spare_copies(self, count: int) -> List[str]:
+        """`count` spare copies for checks nothing else fills (owner 2026-11-26: "I want duplicates of random locked
+        cards to be the filler"): the seed's random locked cards in a shuffled round - every one gets a 2nd copy
+        before any gets a 3rd - so no card piles up. With no locked cards: the random merchant/event locks; with
+        neither: random shop cards (their unlock does nothing - the seed locked none). Never a copy of anything the
+        player set a count for (feedback: copy counts set in stone)."""
+        if not getattr(self, "spare_round", None):
+            set_counts = set(self.options.duplicate_cards.value)  # copies the player set stay exact
+            locked = [n for names in getattr(self, "lock_items", {}).values() for n in names
+                      if n in CARDS_BY_NAME and n not in set_counts]
+            spares = locked or list(getattr(self, "random_encounters", [])) \
+                or [c.name for c in CARDS if c.shop and c.guid not in LEGENDARY_GUIDS]
+            self.spare_round = self.random.sample(spares, len(spares))
+            self.spare_next = 0
+        out = []
+        for _ in range(count):
+            out.append(self.spare_round[self.spare_next % len(self.spare_round)])
+            self.spare_next += 1
+        return out
+
+    def create_filler(self) -> BazaarItem:
+        """Archipelago's own filler (item links, start inventory): a spare copy, classed as one - never a second
+        "real" copy of a card logic could count (review 2026-12-23)."""
+        return self.create_spare(self.get_filler_item_name())
+
+    def create_spare(self, name: str) -> BazaarItem:
+        """A spare copy: logic never needs it (the first copy is the one that counts), so it's filler."""
+        return BazaarItem(name, ItemClassification.filler, item_name_to_id[name], self.player)
 
     def create_items(self) -> None:
         if self.passthrough:
@@ -284,8 +316,10 @@ class BazaarWorld(World):
         # extra copies: the same items, but logic never needs them (the first copy is the one that counts)
         self.multiworld.itempool += [BazaarItem(name, ItemClassification.useful, item_name_to_id[name], self.player)
                                      for name in copies]
-        # what's left after the card budget is filler (more traps and buffs to come, owner 2026-11-10)
-        self.multiworld.itempool += [self.create_filler() for _ in range(slots - len(pool) - len(copies))]
+        # what's left after the card budget: spare copies of random locked cards, never filler (owner 2026-11-26)
+        self.random_encounters = encounters
+        self.spare_round = None
+        self.multiworld.itempool += [self.create_spare(n) for n in self.spare_copies(slots - len(pool) - len(copies))]
         self.fit_logic()
 
     def create_items_from_slot_data(self, data: Dict[str, Any]) -> None:
@@ -299,7 +333,8 @@ class BazaarWorld(World):
         pool += self.encounter_locks + [EVENT_RARITY] * self.event_rarity
         slots = len(self.multiworld.get_unfilled_locations(self.player))
         self.multiworld.itempool += [self.create_item(name) for name in pool[:slots]]
-        self.multiworld.itempool += [self.create_filler() for _ in range(slots - min(slots, len(pool)))]
+        self.random_encounters, self.spare_round = [n for n in self.encounter_locks if n not in LEVEL_UP_ITEMS], None
+        self.multiworld.itempool += [self.create_spare(n) for n in self.spare_copies(slots - min(slots, len(pool)))]
 
     def plentiful_copies(self, pool: List[str]) -> List[str]:
         """Plentiful Items: one more of each hero unlock, pack and merchant/event unlock, and a second set of
@@ -314,12 +349,13 @@ class BazaarWorld(World):
         starter_merchants merchants that never get a lock item. Starters come from merchants with a version below
         Diamond, so Event Rarity Progression leaves at least that version open."""
         def meets(encounter: Encounter) -> bool:
-            heroes = {h for g in encounter.guids for h in EVENTS[g]["heroes"]}
+            # templates a patch took out of the game keep their lock item (ids never reused) but are never met
+            heroes = {h for g in encounter.guids if g in EVENTS for h in EVENTS[g]["heroes"]}
             return "Common" in heroes or bool(heroes & set(self.heroes))
         candidates = [encounter_item(e) for e in ENCOUNTERS if meets(e)]
         self.random.shuffle(candidates)
         early = [name for name in candidates if ENCOUNTERS_BY_ITEM[name].merchant
-                 and any(EVENTS[g]["tier"] in TIERS[:3] for g in ENCOUNTERS_BY_ITEM[name].guids)]
+                 and any(EVENTS[g]["tier"] in TIERS[:3] for g in ENCOUNTERS_BY_ITEM[name].guids if g in EVENTS)]
         self.starter_merchants = sorted(early[:self.options.starter_merchants.value])
         candidates = [name for name in candidates if name not in self.starter_merchants]
         return candidates[:min(free, len(candidates) * self.options.locked_encounters_percent.value // 100)]

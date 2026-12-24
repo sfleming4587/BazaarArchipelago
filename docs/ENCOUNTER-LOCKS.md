@@ -25,7 +25,9 @@ sit behind a progressive item. Designed with the owner 2026-10-01 and 2026-10-02
   items, an `EncounterStep`) has its own unlock, **Level Up: Shiny!** - always in the pool, "treat it like a locked
   merchant in all ways" (anything taken there blocks checks until sold; padlock; Lock Bypass; let through when every
   option on the level-up screen is locked), and a power item. A new one is one row in `items.LEVEL_UPS` (guid, rarity
-  for the let-through). The log names the pick (`ste_`/`enc_` Card Purchased) and memory reads the level-up screen's
+  for the let-through). **Surprise Me (owner, 2026-12-23):** "its own lockable item IN THE NEW SEEDS ... exactly like
+  'Shiny!'" - **Level Up: Surprise Me**, one row with all 24 versions of Pip's random-reward step (patch 1.0.13638 made
+  24 of the 1). ⚠️ Patch 1.0.13638 also re-made Shiny! under a new id: `test_game_ids` names any id a patch drops. The log names the pick (`ste_`/`enc_` Card Purchased) and memory reads the level-up screen's
   options (watcher 2026-11-11). ⚠️ Event Rarity Progression still never locks level-ups. ⚠️ Unverified: whether memory
   places padlocks on level-up options (if not, none shows - never a guessed spot).
 - **Event Rarity Progression:** until the first copy, Diamond merchants/events are locked; the second unlocks
@@ -76,6 +78,12 @@ some locked names may never be offered in a given run. That wastes a slot, never
   held with `run["held_at"]` = that merchant, and stays held until sold, its card or the merchant is unlocked, or a
   bypass is used on the card. Any other locked event goes into `run["event_blocks"]`: `blocked_reason` names it
   until its unlock arrives or Use Bypass spends a bypass on it.
+- **A Use Bypass button under each locked merchant's/event's padlock on the choice screen, before you pick it**
+  (owner 2026-11-30: "Allow bypasses to be used on events, before you even click on the event"; "right under the
+  padlock ... the buttons width should be around the same as the padlock"): `Padlock(kind="bypass", bypass=<guid>)`
+  only while `bypasses_ready() > 0`; placed by `padlocks.spot` just under the padlock, faded by the padlock rules,
+  and it takes clicks only while solid (`overlay.apply_padlock_alphas`; faded or hidden, clicks pass to the game).
+  `use_bypass` puts the guid in `run["bypassed_events"]` - a merchant's items are then allowed too.
 - **All locked:** on every new `Choice`/`Encounter` reading from memory, `encounters.let_through` checks the offers.
   Only events, every one locked: the lowest rarity wins; a tie is picked from a SHA-256 of the screen's instance
   ids, so every reading and reconnect picks the same one. That template is let through for the rest of the run.

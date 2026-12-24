@@ -77,6 +77,69 @@ class TestRunTornDown(unittest.TestCase):
         self.assertEqual((snapshot.level, snapshot.losses, snapshot.prestige), (7, None, 7))
 
 
+class TestRunHero(unittest.TestCase):
+    """2026-12-23, patch 1.0.13638: the log stopped naming the hero ("Changing EHero" is gone); memory has it as
+    Run.Player.Hero (read live: Mak)."""
+
+    def reader(self, fields: dict) -> Reader:
+        reader = Reader()
+        reader.memory = mock.Mock()
+        reader.statics = {"<Run>k__BackingField": 1}
+        reader.memory.ptr.return_value = 0x100
+        reader._get = lambda obj, name: fields[obj, name]
+        return reader
+
+    def test_the_run_s_hero_by_the_game_s_code(self) -> None:
+        self.assertEqual(self.reader({(0x100, "Player"): 0x200, (0x200, "Hero"): "Hero8"}).run_hero(), "Hero8")
+
+    def test_the_run_s_play_mode(self) -> None:
+        self.assertEqual(self.reader({(0x100, "PlayMode"): "Tournament"}).run_mode(), "Tournament")
+
+    def test_unreadable_is_none_never_an_error(self) -> None:
+        self.assertIsNone(self.reader({(0x100, "Player"): 0}).run_hero())
+        self.assertIsNone(self.reader({}).run_hero())  # a field a patch renamed
+        self.assertIsNone(Reader().run_hero())  # not attached
+
+
+class TestMenuHero(unittest.TestCase):
+    """2026-12-23, patch 1.0.13638: the menu's picked hero comes from the main menu's HeroSelectDisplay - the one the
+    game tags screenToDisplaySkinFor = MainMenu (read live: 5 displays, only that one held Karnok)."""
+
+    def test_only_the_main_menu_s_display_is_read(self) -> None:
+        reader = Reader()
+        reader.memory, reader.mono = mock.Mock(), mock.Mock()
+        reader.menu_display = reader.menu_display_class = 0
+        reader.menu_display_searched = -memreader.INPUT_SEARCH_SECONDS
+        display = 0x50
+        reader.mono.classes.return_value = [display]
+        reader.mono.images = {"TheBazaarRuntime": 1}
+        reader.mono.name.return_value = "HeroSelectDisplay"
+        reader.mono.off = {"class_runtime_info": 0}
+        reader.mono.klass.return_value = display
+        reader.memory.ptr.return_value = 0x99  # the class's vtable
+        # a leftover; the menu before the last run (destroyed, still tagged and holding its hero: owner's screenshot
+        # 2026-12-23); the menu's; the collections screen's
+        reader.memory.find_pointer.return_value = [0x10, 0x18, 0x20, 0x30]
+        fields = {(0x10, "screenToDisplaySkinFor"): None, (0x10, "_selectedHero"): None, (0x10, "m_CachedPtr"): 0,
+                  (0x18, "screenToDisplaySkinFor"): "MainMenu", (0x18, "_selectedHero"): "Mak", (0x18, "m_CachedPtr"): 0,
+                  (0x20, "screenToDisplaySkinFor"): "MainMenu", (0x20, "_selectedHero"): "Karnok",
+                  (0x20, "m_CachedPtr"): 0x900,
+                  (0x30, "screenToDisplaySkinFor"): "CollectionsScreen", (0x30, "_selectedHero"): "Mak",
+                  (0x30, "m_CachedPtr"): 0x901}
+        reader._get = lambda obj, name: fields[obj, name]
+        self.assertEqual(reader.menu_hero(), "Karnok")
+        self.assertEqual(reader.menu_display, 0x20)
+        fields[0x20, "_selectedHero"] = "Hero8"  # picked another hero: read without a new search
+        reader.memory.find_pointer.reset_mock()
+        self.assertEqual(reader.menu_hero_now(), "Hero8")
+        reader.memory.find_pointer.assert_not_called()
+        fields[0x20, "m_CachedPtr"] = 0  # the game destroyed it (a new menu after a run): never read again
+        self.assertIsNone(reader.menu_hero_now())
+
+    def test_none_until_found(self) -> None:
+        self.assertIsNone(Reader().menu_hero_now())
+
+
 class TestGameRunsAsAdministrator(unittest.TestCase):
     """The Tempo launcher starts the game as administrator (verified 2026-10-07): Windows refuses to let the client
     read it, which used to look like a game that's "still loading" forever."""
@@ -375,3 +438,72 @@ class TestTooltipPiecesSwitchedOff(unittest.TestCase):
 
     def test_pieces_switched_off_cover_nothing(self) -> None:
         self.assertEqual(self.pieces(on=False), ())
+
+
+class TestOptionArtDrawn(unittest.TestCase):
+    """Owner 2026-11-20: no padlock on the Shiny! level-up orb (other PC's log: "card not placed" the whole screen).
+    An option's art counts as drawn relative to its own biggest size, never an absolute size (memreader.ART_SHOWN)."""
+
+    def test_an_orb_whose_full_size_is_small_is_drawn(self) -> None:
+        self.assertTrue(memreader.art_drawn(0.6, 0.6))  # an absolute 0.9 hid it forever
+
+    def test_shrunk_under_the_stash_is_not_drawn(self) -> None:
+        self.assertFalse(memreader.art_drawn(0.0, 1.0))
+        self.assertFalse(memreader.art_drawn(0.0, 0.0))  # first seen already shrunk
+
+    def test_popping_back_in_shows_from_half_size(self) -> None:
+        self.assertFalse(memreader.art_drawn(0.2, 1.0))
+        self.assertTrue(memreader.art_drawn(0.5, 1.0))
+
+    def test_at_rest_after_a_hover_grew_it_is_still_drawn(self) -> None:
+        self.assertTrue(memreader.art_drawn(0.6, 0.6 * 1.2))
+
+    def test_no_art_field_is_drawn(self) -> None:
+        self.assertTrue(memreader.art_drawn(None, 0.0))
+
+
+class TestOfferSocketsPlaceByType(unittest.TestCase):
+    """Owner 2026-11-20: "the padlock should be on the orb itself" - the Shiny! level-up orb sat in an offer socket on
+    the owner's other PC and was read as a card (Rig + BoxCollider), so it was never placed. Items and skills are
+    placed as cards; any other controller there (an orb, an event card) at its art's centre, like an event option."""
+
+    CLASSES = {1: ("ItemController", 10), 10: ("CardController", 0), 2: ("SkillController", 10),
+               3: ("EncounterController", 10), 4: ("RewardController", 10), 5: ("FancyOrb", 3), 6: ("BigSword", 1)}
+
+    def reader(self, offered_class: int) -> Reader:
+        reader = memreader.Reader()
+        mono = mock.Mock()
+        mono.klass = lambda obj: offered_class if obj == 0x500 else 0
+        mono.name = lambda c: self.CLASSES[c][0]
+        mono.parent = lambda c: self.CLASSES[c][1]
+        reader.mono = mono
+        reader.memory = mock.Mock()
+        reader.memory.i32 = lambda address: 1  # one socket in each array
+        reader.memory.ptr = lambda address: 0x400 if address == 0x320 else 0  # the skill array's socket
+        reader.offers_now = ("LevelUp", frozenset({"ste_orb"}))
+        fields = {(0x1000, "playerItemSockets"): 0, (0x1000, "playerStorageSockets"): 0, (0x400, "CardController"): 0x500,
+                  (0x500, "CardData"): 0x600}
+        reader._get = lambda obj, name: fields.get((obj, name), 0x700)
+        reader._offer_sockets = lambda board, name: 0x300 if name == "opponentSkillSockets" else 0
+        reader._instance_id = lambda data: "ste_orb"
+        reader._native = lambda obj: obj
+        reader._state_now = lambda: "LevelUp"
+        reader.camera = ("matrix",)
+        return reader
+
+    def placed(self, offered_class: int) -> dict:
+        with mock.patch.multiple(memreader.unity, camera_matrix=lambda read, camera: ("matrix",),
+                                 transform_of=lambda read, c: c, object_transform=lambda read, go: go,
+                                 shown=lambda read, t: True, art_scale=lambda read, art: 1.0,
+                                 world=lambda read, t: ((5.0, 6.0, 0.0), None, (1.0, 1.0, 1.0)),
+                                 faces_camera=lambda matrix, placed: True, project=lambda matrix, p: (0.4, 0.5),
+                                 box_rect=lambda *a: (0.1, 0.1, 0.3, 0.4)):
+            return self.reader(offered_class)._card_rects(0x1000, [], {})
+
+    def test_an_orb_in_an_offer_socket_is_placed_at_its_centre(self) -> None:
+        for klass in (3, 4, 5):  # an event card, a reward, anything else
+            self.assertEqual(self.placed(klass), {"ste_orb": (0.4, 0.5, 0.4, 0.5)}, self.CLASSES[klass][0])
+
+    def test_items_and_skills_are_still_placed_as_cards(self) -> None:
+        for klass in (1, 2, 6):  # an item, a skill, an item subclass
+            self.assertEqual(self.placed(klass), {"ste_orb": (0.1, 0.1, 0.3, 0.4)}, self.CLASSES[klass][0])

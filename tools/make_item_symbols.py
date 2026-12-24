@@ -23,8 +23,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from make_card_art import HEIGHT as SIZE  # noqa: E402  (shipped size, square: one size rule for every picture)
 S = 384  # the drawings' grid (their coordinates are on it): drawn this big, shrunk once to SIZE (smooth edges)
 # item id -> the symbol drawing it; ids are the apworld's, never changed (items.py)
-ITEMS = {195166468: "lock_bypass", 195166478: "trap_shield", 195166458: "sell_trap",
-         195166408: "spare_change", 195166409: "pile_of_trinkets", 195166410: "merchants_gossip"}
+ITEMS = {195166468: "lock_bypass", 195166478: "trap_shield", 195166458: "sell_trap"}  # no filler (2026-11-26)
 
 
 def tile(background: str) -> tuple:
@@ -66,33 +65,6 @@ def sell_trap():  # the skull in flames, like the overlay's Sell Trap notice
     d.polygon(((192, 168), (180, 192), (204, 192)), fill=TRAP_BG)
     for x in (166, 192, 218):
         d.line((x, 226, x, 262), fill=TRAP_BG, width=8)
-    return picture
-
-
-def spare_change():  # a short stack of coins
-    picture, d = tile(SEVERITY["warning"])
-    for i, y in enumerate((270, 228, 186, 144)):
-        d.ellipse((112, y, 272, y + 56), fill="#b8860b", outline="#7a5806", width=6)
-        d.ellipse((112, y - 10, 272, y + 46), fill=ACCENT, outline="#7a5806", width=6)
-    return picture
-
-
-def pile_of_trinkets():  # a small heap of gems
-    picture, d = tile(SEVERITY["info"])
-    gems = (((108, 290), "#e0303a"), ((192, 300), "#3aa0ff"), ((276, 290), GOOD), ((150, 210), ACCENT), ((234, 210), "#c77dff"),
-            ((192, 135), MUTED))
-    for (x, y), colour in gems:
-        d.polygon(((x, y - 54), (x + 48, y - 18), (x, y + 40), (x - 48, y - 18)), fill=colour, outline=WINDOW_BG)
-        d.polygon(((x, y - 54), (x + 20, y - 18), (x, y + 40), (x - 20, y - 18)), outline=WINDOW_BG)
-    return picture
-
-
-def merchants_gossip():  # a speech bubble with three dots
-    picture, d = tile(SEVERITY["info"])
-    d.rounded_rectangle((70, 90, 314, 262), radius=60, fill=MUTED)
-    d.polygon(((130, 250), (110, 320), (190, 255)), fill=MUTED)
-    for x in (132, 192, 252):
-        d.ellipse((x - 20, 156, x + 20, 196), fill=SEVERITY["info"])
     return picture
 
 

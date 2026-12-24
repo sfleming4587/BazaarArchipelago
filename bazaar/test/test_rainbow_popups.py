@@ -16,12 +16,12 @@ class TestWhichUnlocksAreGood(unittest.TestCase):
             self.assertTrue(good_unlock(item_name_to_id[name]), name)
         self.assertTrue(good_unlock(EVENT_RARITY_ID))
 
-    def test_single_cards_traps_buffs_and_filler_are_not(self) -> None:
+    def test_single_cards_traps_and_buffs_are_not(self) -> None:
         merchant = next(n for n, e in ENCOUNTERS_BY_ITEM.items() if e.merchant)
         event = next(n for n, e in ENCOUNTERS_BY_ITEM.items() if not e.merchant)
         # owner 2026-11-11: "events that are locked behind their own individual check like single cards" - none
         for item_id in (item_name_to_id["Cutlass"], item_name_to_id[merchant], item_name_to_id[event], SELL_TRAP_ID,
-                        LOCK_BYPASS_ID, TRAP_SHIELD_ID, item_name_to_id["Spare Change"]):
+                        LOCK_BYPASS_ID, TRAP_SHIELD_ID):
             self.assertFalse(good_unlock(item_id), item_id)
 
 
@@ -32,7 +32,7 @@ class TestSpareCopyHasNoRainbow(ClientTestBase):
         from NetUtils import NetworkItem
         self.ctx.overlay = mock.Mock()
         self.ctx.slot = 1
-        self.ctx.items_received = [NetworkItem(item_name_to_id["Spare Change"], 1, 1, 0)]
+        self.ctx.items_received = [NetworkItem(LOCK_BYPASS_ID, 1, 1, 0)]
         self.ctx.items_received += [NetworkItem(item_id, 1, 1, 0) for _ in range(earlier + 1)]
         self.ctx.on_package("ReceivedItems", {"index": earlier + 1, "items": [NetworkItem(item_id, 1, 1, 0)]})
         return self.ctx.overlay.toast.call_args.kwargs["good"]

@@ -64,6 +64,9 @@ class Follower:
 
     def run(self) -> None:
         """The follower thread: asleep until a padlock moves, then a look every FOLLOW_TICK until all are still."""
+        # the same scaling as the Tk thread that worked the positions out: Windows reads a window move in the calling
+        # thread's scaling, so on a monitor not at 100% padlocks would land off their cards (review 2026-11-26)
+        screens.handle_scaling_ourselves()
         while not self.stopped:
             self.woken.wait()
             self.woken.clear()

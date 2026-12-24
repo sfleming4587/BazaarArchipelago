@@ -364,3 +364,35 @@ class TestIconsAreTheSquaresShadow(unittest.TestCase):
         for kind in [kind for kind, *_ in SQUARES] + ["sell_trap"]:
             self.assertIsNotNone(icon_pixels(kind, "#808080", 20), kind)
         self.assertIsNone(icon_pixels("no such square", "#808080", 20))
+
+
+
+class TestTrackerSizesToItsText(unittest.TestCase):
+    """Owner's other PC, 2026-11-26 (log 23:20): the tracker was sized before its text was in (712x504, then its
+    contents asked 742x520), so its right side and bottom were cut off. Measured with its text in, and it grows when
+    its text does."""
+
+    def test_nothing_cut_off_and_it_grows_with_its_text(self) -> None:
+        import tkinter
+        from ..data import HEROES
+        from ..tracker import Tracker
+        root = tkinter.Tk()
+        try:
+            root.withdraw()
+            tracker = Tracker(tkinter, root, lambda: (0, 0, 1920, 1080))
+            data = {h: {"in_seed": True, "unlocked": True, "checks": [], "done": 3, "total": 30, "cards": 140,
+                        "cards_unlocked": 12} for h in HEROES}
+            tracker.update(data)
+            tracker.open()
+            root.update()
+            fits = lambda: (tracker.win.winfo_width(), tracker.win.winfo_height()) == (  # noqa: E731
+                tracker.win.winfo_reqwidth(), tracker.win.winfo_reqheight())
+            self.assertTrue(fits())  # opened with its text in: nothing cut off
+            before = tracker.win.winfo_width()
+            tracker.update({h: {**d, "done": 1234, "total": 56789, "cards_unlocked": 1234, "cards": 56789}
+                            for h, d in data.items()})  # longer text
+            root.update()
+            self.assertTrue(fits())  # grew with it
+            self.assertGreater(tracker.win.winfo_width(), before)
+        finally:
+            root.destroy()

@@ -79,6 +79,13 @@ class ClientTestBase(unittest.TestCase):
     def was_sent(self, name: str) -> bool:
         return location_name_to_id[name] in self.sent
 
+    def see_board(self, *instances: str) -> None:
+        """Memory reads your board (a shop screen): the given instances, or by default all the log says you hold."""
+        from ..memreader import Snapshot
+        held = self.ctx.run.get("inventory", {})
+        board = tuple((n, held.get(i, LOCKED.guid), i) for n, i in enumerate(instances or tuple(held)))
+        self.ctx.read_board(Snapshot("Encounter", None, (), level=1, board=board))
+
 
 class TestBlocking(ClientTestBase):
     def test_holding_a_locked_card_blocks_checks_until_sold(self) -> None:
@@ -319,6 +326,105 @@ class TestCatchUp(ClientTestBase):
         self.assertIsNone(self.ctx.blocked_reason())
 
 
+class TestRunHeroFromMemory(ClientTestBase):
+    """2026-12-23, patch 1.0.13638: the log no longer names the hero, so every run started as "Unknown" and counted
+    nothing. The hero of the run going on now comes from memory (Reader.run_hero)."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.ctx.watched = {"log": self.ctx.log_session, "runs": 0}  # followed before (as TestCatchUp)
+        self.ctx.position = {"log": self.ctx.log_session, "events": 0}
+        self.ctx.reader = mock.Mock()
+        self.ctx.reader.run_hero.return_value = "Vanessa"
+        self.ctx.reader.run_mode.return_value = None
+
+    def test_a_run_going_on_counts_with_memory_s_hero(self) -> None:
+        past = [RunStarted("Unknown"), DayReached(1)]
+        self.parser.in_run, self.parser.day = True, 1
+        self.await_(catch_up(self.ctx, self.parser, past))
+        self.assertEqual(self.ctx.run["hero"], "Vanessa")
+        self.assertTrue(self.was_sent(day_location("Vanessa", 1)))
+
+    def test_the_game_s_code_becomes_the_hero(self) -> None:
+        self.ctx.reader.run_hero.return_value = "Hero8"
+        self.assertEqual(self.ctx.with_run_facts(RunStarted("Unknown", 3)), RunStarted("The Dragons", 3))
+
+    def test_memory_that_cannot_tell_keeps_the_log_s_hero(self) -> None:
+        self.ctx.reader.run_hero.return_value = None
+        self.assertEqual(self.ctx.with_run_facts(RunStarted("Unknown")), RunStarted("Unknown"))
+        self.ctx.reader = None  # no reader at all (not on Windows)
+        self.assertEqual(self.ctx.with_run_facts(RunStarted("Unknown")), RunStarted("Unknown"))
+
+    def test_a_run_that_is_over_never_takes_memory_s_hero(self) -> None:
+        """Memory holds only the run going on now (or the last one, kept): a run that ended is never given it."""
+        past = [RunStarted("Unknown"), DayReached(1), RunEnded(False, 1)]
+        self.await_(catch_up(self.ctx, self.parser, past))
+        self.ctx.reader.run_hero.assert_not_called()
+
+
+class TestLateRunHero(ClientTestBase):
+    """Review 2026-12-23: a run that started while memory couldn't tell its hero stayed "Unknown" - every check
+    blocked - for the whole run. Memory naming it later makes it count from then on."""
+
+    def test_an_unknown_run_counts_once_memory_names_its_hero(self) -> None:
+        self.play(RunStarted("Unknown"), DayReached(1))
+        self.assertFalse(self.was_sent(day_location("Vanessa", 1)))  # nobody knew whose day it was
+        self.ctx.adopt_run_hero("Vanessa")
+        self.play(DayReached(2))
+        self.assertEqual(self.ctx.run["hero"], "Vanessa")
+        self.assertTrue(self.was_sent(day_location("Vanessa", 2)))
+
+    def test_a_late_locked_hero_is_blocked_like_at_the_start(self) -> None:
+        self.play(RunStarted("Unknown"))
+        self.ctx.adopt_run_hero("Dooley")  # in the seed, not unlocked
+        self.play(DayReached(2))
+        self.assertEqual(self.sent, set())
+        self.assertFalse(self.ctx.run["legal"])
+
+    def test_a_known_hero_is_never_replaced(self) -> None:
+        self.play(RunStarted("Vanessa"))
+        self.ctx.adopt_run_hero("Dooley")
+        self.assertEqual(self.ctx.run["hero"], "Vanessa")
+
+
+class TestTournamentRuns(ClientTestBase):
+    """Owner, 2026-12-23: "Ranked is fine, it plays the same as the unranked version, NO TOURNAMENTS". A Tournament
+    run is outside Archipelago: no checks, no blocks, no DeathLink - like no run at all."""
+
+    def test_a_tournament_run_counts_nothing_and_sends_no_deathlink(self) -> None:
+        self.ctx.tags = self.ctx.tags | {"DeathLink"}
+        self.ctx.slot_data.update(death_link=True, death_link_on_concede=True)
+        self.ctx.send_death = mock.AsyncMock()
+        self.play(RunStarted("Vanessa", 0, "Tournament"), DayReached(1), CardGained(LOCKED.guid, "itm_x", False),
+                  PvPFought(1, True), DayReached(2), RunEnded(False, 2, conceded=True))
+        self.assertEqual(self.sent, set())
+        self.assertIsNone(self.ctx.blocked_reason())
+        self.ctx.send_death.assert_not_called()
+
+    def test_the_next_normal_run_counts_again(self) -> None:
+        self.play(RunStarted("Vanessa", 0, "Tournament"), RunEnded(False, 1), RunStarted("Vanessa", 1, "Unranked"),
+                  DayReached(1))
+        self.assertTrue(self.was_sent(day_location("Vanessa", 1)))
+
+    def test_ranked_counts_like_unranked(self) -> None:
+        self.play(RunStarted("Vanessa", 0, "Ranked"), DayReached(1))
+        self.assertTrue(self.was_sent(day_location("Vanessa", 1)))
+
+    def test_no_menu_text_over_a_tournament_board(self) -> None:
+        """Review 2026-12-23: a Tournament run isn't an active run, but its board is up - no menu hero panel text."""
+        self.play(RunStarted("Vanessa", 0, "Tournament"))
+        self.ctx.handle_board_open(True)
+        self.ctx.handle_menu_hero("Dooley")  # a stale menu display read during the run
+        text, warning, big = self.ctx.status_line()
+        self.assertFalse(big)
+        self.assertNotIn("IS LOCKED", text or "")
+
+    def test_memory_s_mode_reaches_the_run_start(self) -> None:
+        self.ctx.reader = mock.Mock()
+        self.ctx.reader.run_hero.return_value, self.ctx.reader.run_mode.return_value = "Mak", "Tournament"
+        self.assertEqual(self.ctx.with_run_facts(RunStarted("Unknown")), RunStarted("Mak", 0, "Tournament"))
+
+
 class TestSavedState(ClientTestBase):
     def test_a_new_seed_does_not_inherit_the_old_seeds_run(self) -> None:
         """The free-Dragons-check bug: saved state was keyed on seed_name, which CommonClient never sets."""
@@ -364,6 +470,21 @@ class TestStatusLine(ClientTestBase):
         self.ctx.handle_board_open(False)  # the main menu
         self.assertIsNotNone(self.ctx.menu_data())
         self.assertTrue(self.ctx.on_menu)
+
+    def test_menu_panel_from_memory_s_hero_with_no_log_line(self) -> None:
+        """Owner, 2026-12-23 (patch 1.0.13638): "There is NO way to tell that karnok was the one unlocked" - the log
+        no longer names a picked hero, so the panel never showed. Memory's menu hero (Reader.menu_hero) fills it."""
+        self.assertIsNone(self.ctx.menu_data())  # no hero known: no panel (the bug)
+        self.ctx.handle_menu_hero("Dooley")  # not unlocked in this seed
+        data = self.ctx.menu_data()
+        self.assertEqual((data["picked"], data["warning"]), ("Dooley", "DOOLEY IS LOCKED - pick another hero"))
+        self.ctx.handle_menu_hero("Vanessa")
+        self.assertEqual(self.ctx.menu_data()["warning"], None)
+        self.ctx.handle_menu_hero(None)  # not readable for a moment: the panel keeps what it had
+        self.assertEqual(self.ctx.menu_data()["picked"], "Vanessa")
+        # a run: the game builds a new menu afterwards, so the old pick is forgotten until memory finds the new one
+        self.play(RunStarted("Vanessa"), RunEnded(False, 1))
+        self.assertIsNone(self.ctx.menu_hero)
 
     def test_run_shows_hero_day_and_goal(self) -> None:
         self.play(RunStarted("Vanessa"), DayReached(2))
@@ -516,7 +637,6 @@ class TestItemPopUps(ClientTestBase):
         self.assertEqual(self.ctx.item_pictures(single),
                          (f"{min(ENCOUNTER_UNLOCKS[single])}@{EVENTS[min(ENCOUNTER_UNLOCKS[single])]['tier']}",))
         self.assertEqual(self.ctx.item_pictures(SELL_TRAP_ID), (f"item-{SELL_TRAP_ID}",))
-        self.assertEqual(self.ctx.item_pictures(item_name_to_id["Spare Change"]), (f"item-{item_name_to_id['Spare Change']}",))
         diamond = self.ctx.item_pictures(EVENT_RARITY_ID, 0)
         self.assertTrue(diamond)
         self.assertTrue(all(EVENTS.get(g, {}).get("tier") == RARITY_STAGES[0] or
@@ -530,11 +650,15 @@ class TestItemPopUps(ClientTestBase):
         self.assertGreater(len(cards), 3)  # every card, never "+ N more"
         self.assertTrue(all(key == f"{key.split('@')[0]}@{CARDS_BY_GUID[key.split('@')[0]].tier}" for key in cards))
 
+    def test_an_old_seeds_filler_still_pops_up_with_its_name_and_picture(self) -> None:
+        """Owner 2026-12-23: no filler in new seeds, "And still work with past seeds" - a v0.9.5 seed's Spare Change
+        (id BASE + 200) is named and pictured, never "Unknown item"."""
+        spare = BASE_ID + 200
+        self.assertEqual(self.send(1, spare), ["FOUND: Spare Change"])
+        self.assertEqual(self.ctx.item_pictures(spare), (f"item-{spare}",))
+
     def test_own_unlock_is_not_announced_twice(self) -> None:
         self.assertEqual(self.send(1, BASE_ID + LOCKED.ap_id), [])  # the UNLOCKED pop-up covers it
-
-    def test_own_filler_pops_up(self) -> None:
-        self.assertEqual(self.send(1, item_name_to_id["Spare Change"]), ["FOUND: Spare Change"])
 
     def test_item_received_from_another_player_names_them(self) -> None:
         self.ctx.overlay = mock.Mock()
@@ -543,9 +667,9 @@ class TestItemPopUps(ClientTestBase):
         self.ctx.slot_info = {1: NetworkSlot("Me", GAME, SlotType.player),
                               2: NetworkSlot("Friend", "Other", SlotType.player)}
         self.ctx.on_print_json({"type": "ItemSend", "receiving": 1, "data": [{"text": "x"}],
-                                "item": NetworkItem(item_name_to_id["Spare Change"], 1, 2, 0)})
+                                "item": NetworkItem(123, 1, 2, 0)})  # an id with no pop-up of its own
         self.assertEqual([c.args[0] for c in self.ctx.overlay.toast.call_args_list],
-                         ["RECEIVED: Spare Change from Friend"])
+                         ["RECEIVED: Unknown item (ID: 123) from Friend"])
 
 
 class TestNewRunIsACleanSlate(ClientTestBase):
@@ -723,8 +847,82 @@ class TestSellTraps(ClientTestBase):
     ITEM = next(c for c in CARDS if c.shop and c.hero == "Common" and c.guid != LOCKED.guid)
 
     def receive_trap(self) -> None:
+        self.see_board()
         self.ctx.items_received.append(NetworkItem(item_name_to_id["Sell Trap"], 0, 0, 0))
         self.ctx.receive_traps()
+
+    def test_trap_never_picks_what_memory_doesnt_see(self) -> None:
+        """Owner 2026-11-30: a trap hit a used-up Tiny World Ticket (no "sold" line in the log, so the log still had
+        it). "it has to be proven the item is still on the board to go into the sell trap"."""
+        self.play(RunStarted("Vanessa"), CardGained(self.ITEM.guid, "itm_used", False),
+                  CardGained(self.ITEM.guid, "itm_a", False))
+        for _ in range(20):
+            self.see_board("itm_a")  # the used-up one is gone from memory's board
+            self.ctx.items_received.append(NetworkItem(item_name_to_id["Sell Trap"], 0, 0, 0))
+            self.ctx.receive_traps()
+            self.assertEqual([t["instance"] for t in self.ctx.run["traps"]], ["itm_a"])  # never itm_used
+        self.see_board()  # memory sees both again: the next trap can take itm_used
+        self.ctx.items_received.append(NetworkItem(item_name_to_id["Sell Trap"], 0, 0, 0))
+        self.ctx.receive_traps()
+        self.assertEqual({t["instance"] for t in self.ctx.run["traps"]}, {"itm_a", "itm_used"})
+
+    def test_trap_waits_for_a_board_read(self) -> None:
+        """No read (a fight, the reader off): the trap waits and lands on the next read (owner OK 2026-11-30)."""
+        self.play(RunStarted("Vanessa"), CardGained(self.ITEM.guid, "itm_a", False), DayReached(2))
+        self.ctx.read_board(None)
+        self.ctx.items_received.append(NetworkItem(item_name_to_id["Sell Trap"], 0, 0, 0))
+        self.ctx.receive_traps()
+        self.assertEqual(self.ctx.run.get("traps", []), [])  # not dodged, not landed
+        self.assertEqual(self.ctx.traps_seen, 0)
+        self.see_board()
+        self.assertEqual([t["instance"] for t in self.ctx.run["traps"]], ["itm_a"])
+        self.assertEqual(self.ctx.traps_seen, 1)
+
+    def test_a_failed_read_is_no_proof(self) -> None:
+        """A fight screen, or a Run read that failed (no level), is no read: the trap waits."""
+        from ..memreader import Snapshot
+        self.play(RunStarted("Vanessa"), CardGained(self.ITEM.guid, "itm_a", False))
+        for snapshot in (Snapshot("PVPCombat", None, (), level=1, board=((0, self.ITEM.guid, "itm_a"),)),
+                         Snapshot("Encounter", None, ())):
+            self.ctx.read_board(snapshot)
+            self.assertIsNone(self.ctx.board_read)
+
+    def test_no_proof_while_the_game_loads_a_saved_run(self) -> None:
+        """Owner's log 2026-11-30: game restarted mid-run, two traps dodged on an empty board read 4 s before the game
+        logged the resumed run. A saved run this game session hasn't resumed is no proof: the trap waits for it."""
+        self.play(RunStarted("Vanessa"), CardGained(self.ITEM.guid, "itm_a", False), DayReached(2))
+        self.ctx.log_session = "a new game session"  # the game was restarted; its log hasn't resumed the run yet
+        self.ctx.items_received.append(NetworkItem(item_name_to_id["Sell Trap"], 0, 0, 0))
+        self.ctx.receive_traps()
+        from ..memreader import Snapshot
+        self.ctx.read_board(Snapshot("Choice", None, (), level=1, board=()))  # the run not loaded yet: empty
+        self.assertIsNone(self.ctx.board_read)
+        self.assertEqual((self.ctx.traps_seen, self.ctx.run.get("traps", [])), (0, []))  # not dodged
+        self.ctx.run["log"] = self.ctx.log_session  # what handle_run_started does on "Resumed"
+        self.see_board()
+        self.assertEqual([t["instance"] for t in self.ctx.run["traps"]], ["itm_a"])
+
+    def test_a_target_that_vanishes_clears_the_trap(self) -> None:
+        """Used up after the trap picked it: gone from memory for TRANSFORM_WAIT -> the trap is done (owner OK
+        2026-11-30). Gone for less (a read between screens) changes nothing."""
+        from ..client import TRANSFORM_WAIT
+        self.play(RunStarted("Vanessa"), CardGained(self.ITEM.guid, "itm_a", False), DayReached(2))
+        self.receive_trap()
+        with mock.patch("time.monotonic", return_value=1000.0):
+            self.see_board("itm_other")
+        with mock.patch("time.monotonic", return_value=1000.0 + TRANSFORM_WAIT - 1):
+            self.see_board("itm_other")
+        self.assertEqual(len(self.ctx.run["traps"]), 1)  # not yet
+        with mock.patch("time.monotonic", return_value=1000.0 + TRANSFORM_WAIT - 0.5):
+            self.see_board()  # seen again: the clock restarts
+        with mock.patch("time.monotonic", return_value=1000.0 + TRANSFORM_WAIT + 1):
+            self.see_board("itm_other")
+        self.assertEqual(len(self.ctx.run["traps"]), 1)
+        with mock.patch("time.monotonic", return_value=1000.0 + 3 * TRANSFORM_WAIT):
+            self.see_board("itm_other")
+        self.assertEqual(self.ctx.run["traps"], [])
+        self.play(DayReached(5))
+        self.assertIsNone(self.ctx.blocked_reason())
 
     def test_trap_gives_two_days_then_blocks_until_sold(self) -> None:
         self.play(RunStarted("Vanessa"), CardGained(self.ITEM.guid, "itm_a", False), DayReached(2))
@@ -979,6 +1177,7 @@ class TestKeptIntoPvP(ClientTestBase):
     def test_an_overdue_sell_trap_item_counts_too(self) -> None:
         item = TestSellTraps.ITEM
         self.play(RunStarted("Vanessa"), CardGained(item.guid, "itm_a", False), DayReached(2))
+        self.see_board()
         self.ctx.items_received.append(NetworkItem(item_name_to_id["Sell Trap"], 0, 0, 0))
         self.ctx.receive_traps()  # sell before day 4 starts
         self.play(self.PVP, PvPFought(3, True), DayReached(4), self.PVP)  # day 4's fight: overdue
@@ -1029,6 +1228,23 @@ class TestUnblockCommand(ClientTestBase):
         self.assertIsNone(self.ctx.blocked_reason())
         self.play(DayReached(2))
         self.assertTrue(self.was_sent(day_location("Vanessa", 2)))
+
+    def test_unblock_confirm_clears_every_kind_of_block(self) -> None:
+        """Owner 2026-11-26: "unblock confirm gets rid of EVERY check blocker" (it had missed a run kept into a PvP
+        fight). Each reason blocked_reason can give, on its own: it blocks, and /unblock confirm lifts it."""
+        from ..client import BazaarCommandProcessor
+        from ..data import EVENTS
+        blocks = {"deathlink_owed": True, "concede_reason": "- TEST", "counting": False,
+                  "event_blocks": [next(iter(EVENTS))], "forfeit": {"cards": [], "names": ["X"], "trap": True},
+                  "held": {"itm_x": LOCKED.guid}, "traps": [{"instance": "itm_x", "guid": LOCKED.guid, "deadline": 0}]}
+        for key, value in blocks.items():
+            with self.subTest(block=key):
+                self.play(RunStarted("Vanessa"), CardGained(LOCKED.guid, "itm_x", False))
+                self.ctx.run.update(held={})
+                self.ctx.run[key] = value
+                self.assertIsNotNone(self.ctx.blocked_reason())
+                BazaarCommandProcessor(self.ctx)("/unblock confirm")
+                self.assertIsNone(self.ctx.blocked_reason())
 
 
 class TestDeathLinkCommand(ClientTestBase):
@@ -1130,6 +1346,20 @@ class TestRunIdentity(ClientTestBase):
         self.assertTrue(self.was_sent(day_location("Vanessa", 7)))
         self.assertTrue(self.was_sent("Vanessa - Day 7 PvP Win"))
         self.assertFalse(self.was_sent("Vanessa - Day 2 PvP Win"))
+
+    def test_resumed_with_no_hero_named_is_still_the_tracked_run(self) -> None:
+        """Review 2026-12-23 (patch 1.0.13638): the log never names the hero, and memory isn't asked for a run that's
+        over - a tracked run resumed after a game restart arrives "Unknown" and must still be the same run, or its
+        checks are lost and what it owed (a DeathLink, held cards) is wiped."""
+        self.play(RunStarted("Vanessa", 0), *[DayReached(d) for d in range(1, 7)])
+        self.write_prev_log(["[10:00:01.000] [StartRunAppState] Run initialization finalized."])  # never finished
+        self.ctx.log_session = "11:00:00.000"  # the game was restarted
+        self.sent.clear()
+        self.play(RunStarted("Unknown", 0), DayReached(1), DayReached(2))
+        self.assertEqual((self.ctx.run["hero"], self.ctx.run["day"]), ("Vanessa", 7))
+        self.assertTrue(self.was_sent(day_location("Vanessa", 7)))
+        self.play(RunEnded(False, 2), RunStarted("Mak", 1))  # a hero that IS named and different: a new run
+        self.assertEqual(self.ctx.run["hero"], "Mak")
 
     def test_a_game_closed_mid_fight_comes_back_a_day_later_and_the_client_catches_up(self) -> None:
         """Owner, 2026-10-06: closed the game during the day-1 PvP fight; it resumed on day 2 with the win counted
@@ -1383,6 +1613,7 @@ class TestReconnectCarriesOn(ClientTestBase):
         self.ctx.items_received.append(NetworkItem(item_name_to_id["Sell Trap"], 0, 0, 0))
         self.ctx.receive_traps()
         self.reconnect(*[DayReached(d) for d in range(2, 9)])
+        self.see_board()  # lands on memory's first read
         self.assertEqual(self.ctx.run["traps"][0]["deadline"], 10)  # day 8 + 2
         self.assertTrue(self.was_sent(day_location("Vanessa", 8)))
 
@@ -1721,6 +1952,31 @@ class TestEncounterLocks(ClientTestBase):
         self.assertIsNone(self.ctx.blocked_reason())
         self.assertEqual(self.ctx.bypasses_ready(), 0)
         self.play(EncounterEntered(guid), DayReached(2))  # allowed for the rest of the run
+        self.assertTrue(self.was_sent(day_location("Vanessa", 2)))
+
+    def test_a_bypass_button_under_a_locked_events_padlock_before_going_in(self) -> None:
+        """Owner 2026-11-30: "Allow bypasses to be used on events, before you even click on the event"; the button
+        right under the padlock, only while a bypass is ready."""
+        from unittest import mock
+        from ..items import LOCK_BYPASS_ID
+        from ..logparser import EncounterEntered
+        from ..memreader import Offer, Snapshot
+        self.ctx.overlay = mock.Mock()
+        guid, free = self.event_lock.guids[0], _event("Bronze")
+        screen = Snapshot("Choice", None, (Offer("enc_0", guid, "EventEncounter"), Offer("enc_1", free, "EventEncounter")))
+        self.play(RunStarted("Vanessa"), DayReached(1))
+        self.ctx.handle_snapshot(screen)
+        shown = lambda: self.ctx.overlay.show_padlocks.call_args.args[0]
+        self.assertEqual([lock.kind for lock in shown() if lock.card == "enc_0"], ["lock"])  # no bypass: no button
+        self.receive(LOCK_BYPASS_ID)
+        self.ctx.refresh_padlocks()
+        buttons = [lock for lock in shown() if lock.kind == "bypass"]
+        self.assertEqual([(b.card, b.bypass) for b in buttons], [("enc_0", guid)])
+        self.ctx.use_bypass(guid)  # the button, before going in
+        self.assertEqual(self.ctx.bypasses_ready(), 0)
+        self.assertFalse([lock for lock in shown() if lock.card == "enc_0"])  # padlock and button gone
+        self.play(EncounterEntered(guid), DayReached(2))
+        self.assertIsNone(self.ctx.blocked_reason())
         self.assertTrue(self.was_sent(day_location("Vanessa", 2)))
 
     def test_a_locked_merchant_only_blocks_what_you_take_there(self) -> None:
